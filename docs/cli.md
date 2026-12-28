@@ -330,8 +330,13 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   The environment equivalents are MACRDP_ENABLE_PROGRESSIVE
                           #   and MACRDP_PROGRESSIVE_MOTION. Omit the latter or set
                           #   it to 0 to use the original Progressive output.
-                          #   With motion enabled, a vertical scroll of up to 256
-                          #   pixels can reuse matching tiles. For competing row
+                          #   With motion enabled, vertical scrolls up to 256
+                          #   pixels can reuse matching tiles. On screens up to
+                          #   two million pixels, shifts of 257–512 pixels need
+                          #   a strong vote and verified coverage of at least a
+                          #   quarter of the damage. They must cover over 25%
+                          #   more pixels than a competing short shift.
+                          #   For competing short-range row
                           #   offsets, compare up to three candidates and require
                           #   a clear winner by verified pixel coverage. At a scroll
                           #   boundary it leaves stationary edges in place, copies
@@ -346,7 +351,21 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   Redraws of 48 tiles or more use up to four CPU
                           #   threads in tile order. Redraw bursts keep the
                           #   pre-transition view until a 250 ms gap or recall.
-                          #   After the first image, a redraw with no copies that
+                          #   After the first image, a redraw with no copies and
+                          #   at least 48 KiB can use up to 24 lossless strips
+                          #   covering at most 131,072 pixels and a third of
+                          #   the display. This compares every changed row
+                          #   against the retained reference, for instance when
+                          #   a thin focus border surrounds unchanged text.
+                          #   When at least 4,096 edge pixels differ by at
+                          #   most 1/255 per RGB channel, an overlay can
+                          #   leave those pixels in place. The same check
+                          #   applies after saved-view copies with 5 to
+                          #   under 48 KiB of bitmap data. This requires
+                          #   matching alpha, existing contrast and at
+                          #   least 4,096 pixels of repairs. Retain original
+                          #   samples to prevent drift across frames.
+                          #   Otherwise a redraw with no copies that
                           #   costs at least 96 KiB may use ClearCodec with ZGFX
                           #   for the bounds of the changed pixels. This requires
                           #   at most two million pixels, neither dimension over
@@ -356,10 +375,12 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   up to 24 lossless repairs (131,072 pixels total)
                           #   in one ZGFX message. After ordered surface copies,
                           #   bitmaps from 48 KiB to below 256 KiB can use a
-                          #   larger budget of 524,288 pixels. It compares up to
+                          #   larger budget of 32 repairs and 524,288 pixels.
+                          #   It compares up to
                           #   524,288 pixels against the post-copy image to trim
                           #   unchanged margins. For up to 131,072 remaining
-                          #   pixels, it can split along unchanged columns if
+                          #   pixels, it can split along unchanged columns or
+                          #   group changed spans on adjacent rows if
                           #   the pieces save at least a third of the area and
                           #   fit the same 24-command limit.
                           #   It keeps the Progressive bitmap
@@ -385,7 +406,11 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   memory. A repaint clears all three. With working
                           #   acknowledgements, keep the newest pending capture
                           #   while waiting up to 900 ms after frames of 48 KiB or
-                          #   more. When two frames are outstanding and a reply
+                          #   more. With one such frame outstanding, one edit
+                          #   fitting a 64×64 box may follow after the bitrate
+                          #   interval on screens up to two million pixels.
+                          #   Full repaints never use this exception.
+                          #   When two frames are outstanding and a reply
                           #   takes at least 140 ms, wait for an ACK on scrolls
                           #   of 16 to under 48 KiB. Allow 100 ms or the normal
                           #   bitrate interval, whichever is longer.

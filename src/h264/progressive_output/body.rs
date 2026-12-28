@@ -117,9 +117,39 @@ impl Body {
     pub(super) fn prefer_repairs(
         &mut self,
         surface: u16,
+        dims: (u16, u16),
+        pixels: &[u8],
+        first: u8,
+    ) -> usize {
+        self.try_repairs(surface, dims, pixels, first, None)
+    }
+
+    // The caller supplies the full image after any saved-view copies.
+    // Only install a new reference together with a successful replacement.
+    pub(super) fn prefer_overlay(
+        &mut self,
+        surface: u16,
+        dims: (u16, u16),
+        pixels: &[u8],
+        reference: &[u8],
+        first: u8,
+    ) -> Option<(usize, Option<Vec<u8>>)> {
+        let restored = self.commands.len() > 1;
+        if !restored && self.bytes() < LARGE {
+            return None;
+        }
+        let (strips, next) = crate::progressive::overlay_strips(dims, reference, pixels, restored)?;
+        let count = self.try_repairs(surface, dims, pixels, first, Some(&strips));
+        (count > 0).then_some((count, next))
+    }
+
+    fn try_repairs(
+        &mut self,
+        surface: u16,
         (w, h): (u16, u16),
         pixels: &[u8],
         first: u8,
+        overlay: Option<&[ironrdp_pdu::codecs::rfx::RfxRectangle]>,
     ) -> usize {
         // A saved or scrolled pane can still leave a lot of glyphs to
         // send. Compare only the residual bitmap, keeping every copy.
@@ -130,11 +160,17 @@ impl Body {
         let current = last.size();
         let large = has_copies && current >= LARGE;
         let limit = if large { 256 } else { 96 } * 1024;
-        if !(PATCH_MIN..limit).contains(&current)
+        let repairs = overlay.unwrap_or(&self.repairs);
+        let max_repairs = if large {
+            crate::progressive::MAX_LARGE_REPAIRS
+        } else {
+            crate::progressive::MAX_REPAIRS
+        };
+        if (overlay.is_none() && !(PATCH_MIN..limit).contains(&current))
             || pixels.len() > 8_000_000
             || pixels.len() != usize::from(w) * usize::from(h) * 4
-            || self.repairs.is_empty()
-            || self.repairs.len() > 24
+            || repairs.is_empty()
+            || repairs.len() > max_repairs
         {
             return 0;
         }
@@ -142,7 +178,7 @@ impl Body {
         let raw_limit = if large { 512 } else { 160 } * 1024;
         let mut encoder = ClearCodecEncoder::new();
         let mut raw = Vec::new();
-        for (i, r) in self.repairs.iter().enumerate() {
+        for (i, r) in repairs.iter().enumerate() {
             let area = usize::from(r.width) * usize::from(r.height);
             if area == 0
                 || area > budget
@@ -192,7 +228,7 @@ impl Body {
             bytes,
             name: "ClearCodec repairs",
         });
-        self.repairs.len()
+        repairs.len()
     }
 
     /// An independent lossless redraw can compress much better on text.
@@ -326,10 +362,112 @@ impl Body {
 mod tests {
     use super::*;
     use ironrdp_graphics::zgfx::Decompressor;
+
+    fn trial_bitmap(size: usize) -> Vec<u8> {
+        (0..size)
+            .scan(19u32, |state, _| {
+                *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                Some((*state >> 24) as u8)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sparse_overlay_round_trips_the_entire_screen_across_sequence_wrap() {
+        const W: usize = 613;
+        const H: usize = 337;
+        let dims = (W as u16, H as u16);
+        let old = [1, 2, 3, 255].repeat(W * H);
+        let mut pixels = old.clone();
+        for y in 0..H {
+            for x in 0..W {
+                if x == 0
+                    || x == W - 1
+                    || y == 0
+                    || y == H - 1
+                    || ((78..102).contains(&y) && (41..523).contains(&x))
+                    || (y == 138 && matches!(x, 35 | 68 | 161))
+                {
+                    let offset = 4 * (y * W + x);
+                    pixels[offset..offset + 3].copy_from_slice(&[128, (x / 16) as u8, y as u8]);
+                }
+            }
+        }
+        let mut body = Body::prepare(
+            4,
+            Update {
+                bitmap: Some(trial_bitmap(80_000)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(body.bytes() >= LARGE);
+        let (count, next) = body.prefer_overlay(4, dims, &pixels, &old, 254).unwrap();
+        assert!(next.is_none());
+        assert!((3..=24).contains(&count));
+        let mut raw = Vec::new();
+        Decompressor::new()
+            .decompress(&encode_vec(&*body.commands[0]).unwrap(), &mut raw)
+            .unwrap();
+        let mut cursor = ironrdp_core::ReadCursor::new(&raw);
+        let mut decoder = ironrdp_graphics::clearcodec::ClearCodecDecoder::new();
+        let mut replay = old;
+        for i in 0..count {
+            let GfxPdu::WireToSurface1(pdu) = ironrdp_core::decode_cursor(&mut cursor).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(pdu.surface_id, 4);
+            assert_eq!(pdu.codec_id, Codec1Type::ClearCodec);
+            assert_eq!(pdu.bitmap_data[1], 254u8.wrapping_add(i as u8));
+            let r = pdu.destination_rectangle;
+            let width = r.right - r.left;
+            let decoded = decoder
+                .decode(&pdu.bitmap_data, width, r.bottom - r.top)
+                .unwrap();
+            for (row, line) in decoded.chunks_exact(usize::from(width) * 4).enumerate() {
+                let at = ((usize::from(r.top) + row) * W + usize::from(r.left)) * 4;
+                replay[at..at + line.len()].copy_from_slice(line);
+            }
+        }
+        assert!(cursor.is_empty());
+        assert!(replay == pixels);
+    }
+
+    #[test]
+    fn sparse_overlay_rejects_fragmentation_density_and_wrong_references() {
+        let old = [3, 7, 9, 255].repeat(512 * 512);
+        let mut sparse = old.clone();
+        for y in (0..512).step_by(4) {
+            sparse[y * 512 * 4] = 99;
+        }
+        let mut body = Body::prepare(
+            1,
+            Update {
+                bitmap: Some(trial_bitmap(80_000)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let original = encode_vec(&*body.commands[0]).unwrap();
+        assert!(body.bytes() >= LARGE);
+        let dense = vec![0; old.len()];
+        for (reference, pixels) in [
+            (&old[..], &sparse),
+            (&old, &dense),
+            (&old[4..], &sparse),
+            (&old, &old),
+        ] {
+            assert!(body
+                .prefer_overlay(1, (512, 512), pixels, reference, 0)
+                .is_none());
+            assert_eq!(encode_vec(&*body.commands[0]).unwrap(), original);
+        }
+    }
+
     #[test]
     fn sparse_repairs_keep_copy_order_and_wrap_after_the_last_sent_bitmap() {
         use ironrdp_pdu::codecs::rfx::RfxRectangle;
-        let mut pixels = [0, 0, 0, 255].repeat(512 * 256);
         let rects = vec![
             RfxRectangle {
                 x: 13,
@@ -350,7 +488,37 @@ mod tests {
                 height: 35,
             },
         ];
-        for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
+        check_repairs(rects, 30_000, 3);
+    }
+
+    #[test]
+    fn extra_fragments_require_a_large_bitmap_and_still_wrap_in_order() {
+        for (rows, size, expected) in [
+            (24, 30_000, 24),
+            (25, 30_000, 0),
+            (25, 60_000, 25),
+            (32, 60_000, 32),
+            (33, 60_000, 0),
+        ] {
+            let rects = (0..rows)
+                .map(|i| ironrdp_pdu::codecs::rfx::RfxRectangle {
+                    x: i % 2 * 64,
+                    y: i * 7,
+                    width: 128,
+                    height: 7,
+                })
+                .collect();
+            check_repairs(rects, size, expected);
+        }
+    }
+
+    fn check_repairs(
+        rects: Vec<ironrdp_pdu::codecs::rfx::RfxRectangle>,
+        size: usize,
+        expected: usize,
+    ) {
+        let mut pixels = [0, 0, 0, 255].repeat(512 * 256);
+        for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             p[0] = (i / 512) as u8;
             p[2] = (i % 512 / 24) as u8;
         }
@@ -358,7 +526,7 @@ mod tests {
             4,
             Update {
                 copies: vec![crate::progressive::screen_copy(5, 4, 512, 256)],
-                bitmap: Some(vec![0; 30_000]),
+                bitmap: Some(trial_bitmap(size)),
                 repairs: rects.clone(),
                 ..Default::default()
             },
@@ -366,7 +534,12 @@ mod tests {
         .unwrap();
         let original = encode_vec(&*body.commands[0]).unwrap();
         let before = body.bytes();
-        assert_eq!(body.prefer_repairs(4, (512, 256), &pixels, 254), 3);
+        assert_eq!(body.prefer_repairs(4, (512, 256), &pixels, 254), expected);
+        if expected == 0 {
+            assert_eq!(body.bytes(), before);
+            assert_eq!(encode_vec(&*body.commands[0]).unwrap(), original);
+            return;
+        }
         assert!(body.bytes() < before / 2);
         assert_eq!(body.commands.len(), 2);
         assert_eq!(encode_vec(&*body.commands[0]).unwrap(), original);
@@ -385,7 +558,7 @@ mod tests {
             };
             assert_eq!(pdu.surface_id, 4);
             assert_eq!(pdu.codec_id, Codec1Type::ClearCodec);
-            assert_eq!(pdu.bitmap_data[1], [254, 255, 0][i]);
+            assert_eq!(pdu.bitmap_data[1], 254u8.wrapping_add(i as u8));
             let d = pdu.destination_rectangle;
             assert_eq!(
                 (d.left, d.top, d.right - d.left, d.bottom - d.top),
@@ -410,12 +583,7 @@ mod tests {
         use ironrdp_pdu::codecs::rfx::RfxRectangle;
         let frame = [50, 66, 125, 255].repeat(1024 * 768);
         for (copy, height, expected) in [(true, 512, 8), (false, 512, 0), (true, 576, 0)] {
-            let data: Vec<u8> = (0..120 * 1024)
-                .scan(19u32, |state, _| {
-                    *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                    Some((*state >> 24) as u8)
-                })
-                .collect();
+            let data = trial_bitmap(120 * 1024);
             let mut body = Body::prepare(
                 1,
                 Update {

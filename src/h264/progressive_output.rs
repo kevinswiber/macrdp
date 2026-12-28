@@ -34,6 +34,11 @@ pub(super) fn supported(caps: &CapabilitySet) -> bool {
 struct Frame {
     pixels: Vec<u8>,
     repaint: bool,
+    pending_since: Option<Instant>,
+    latest: Option<Instant>,
+    replaced: u32,
+    inspected: bool,
+    follow_up: bool,
 }
 
 #[derive(Default)]
@@ -54,6 +59,30 @@ struct Encoder {
     index: u32,
     next_at: Option<Instant>,
     ack_deadline: Option<Instant>,
+    large: bool,
+}
+
+// Permit one local edit after a heavy update. The screen comparison runs
+// outside both locks and only after the usual bitrate interval. One small
+// bounding box can straddle four tiles, so check the extent on both axes.
+fn local_edit((w, h): (u16, u16), before: &[u8], after: &[u8]) -> bool {
+    let stride = usize::from(w) * 4;
+    if w == 0
+        || h == 0
+        || before.len() != after.len()
+        || after.len() > 8_000_000
+        || stride.checked_mul(usize::from(h)) != Some(after.len())
+    {
+        return false;
+    }
+    let screen = ironrdp_pdu::codecs::rfx::RfxRectangle {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+    };
+    crate::progressive::bounds(stride, before, after, &screen)
+        .is_some_and(|r| r.width <= 64 && r.height <= 64)
 }
 
 /// A late or missing old ACK must not throttle every future frame. On
@@ -117,6 +146,7 @@ impl RecentFrames {
     }
 }
 
+#[derive(Default)]
 struct Queue {
     recent: RecentFrames,
     // None while the worker owns the encoder. The idle handoff and the
@@ -127,6 +157,39 @@ struct Queue {
     // restore raced ahead of its final enqueue.
     generation: u64,
     waiting_for_ack: bool,
+}
+
+impl Queue {
+    fn can_probe(&self, encoder: &Encoder, outstanding: u32, now: Instant) -> bool {
+        encoder.large
+            && encoder.generation == self.generation
+            && encoder.previous.is_some()
+            && outstanding == 1
+            && !self.recent.full()
+            && self.recent.tracking
+            && self.recent.ids[1].is_some()
+            && encoder.next_at.is_some_and(|at| now >= at)
+            && encoder.ack_deadline.is_some_and(|until| now < until)
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|f| !f.inspected && !f.repaint)
+    }
+
+    // A capture or pause can race the comparison. Never overwrite a
+    // newer capture or restore pixels discarded by a pause.
+    fn finish_probe(&mut self, mut frame: Frame, generation: u64, small: bool) -> Option<Frame> {
+        if self.generation != generation || self.pending.is_some() {
+            return None;
+        }
+        if small {
+            frame.follow_up = true;
+            return Some(frame);
+        }
+        frame.inspected = true;
+        self.pending = Some(frame);
+        None
+    }
 }
 
 struct Session {
@@ -171,11 +234,8 @@ impl Output {
         }
         Self(Arc::new(Session {
             queue: Mutex::new(Queue {
-                recent: RecentFrames::default(),
                 idle: Some(Encoder::default()),
-                pending: None,
-                generation: 0,
-                waiting_for_ack: false,
+                ..Queue::default()
             }),
             cancelled: AtomicBool::new(false),
             dims,
@@ -227,6 +287,12 @@ impl Output {
         let mut queue = self.0.queue.lock().unwrap();
         let frame = queue.pending.get_or_insert_with(Frame::default);
         frame.repaint |= repaint;
+        let now = Instant::now();
+        frame.pending_since.get_or_insert(now);
+        if frame.latest.replace(now).is_some() {
+            frame.replaced = frame.replaced.saturating_add(1);
+        }
+        frame.inspected = false;
         frame.pixels.clear();
         frame.pixels.reserve(row * rows);
         if stride == row {
@@ -304,6 +370,21 @@ impl Session {
                     if !wait_for_recent && !queue.recent.pacing(&encoder, Instant::now()) {
                         break (queue.pending.take().unwrap(), queue.generation);
                     }
+                    if queue.can_probe(&encoder, outstanding, Instant::now()) {
+                        let frame = queue.pending.take().unwrap();
+                        let generation = queue.generation;
+                        drop(queue);
+                        drop(server);
+                        let small = local_edit(
+                            self.dims,
+                            encoder.previous.as_deref().unwrap(),
+                            &frame.pixels,
+                        );
+                        let mut queue = self.queue.lock().unwrap();
+                        if let Some(frame) = queue.finish_probe(frame, generation, small) {
+                            break (frame, generation);
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             };
@@ -373,6 +454,26 @@ impl Session {
                 < u64::from(w) * u64::from(h) * 3;
         let mut advances_codec = update.bitmap.is_some();
         let encoded = update.bitmap.as_ref().map_or(0, Vec::len);
+        // A saved-view recall can leave small changes inside copied tiles.
+        // All copies in this batch share the same offscreen source.
+        let recalled = if restored
+            && (body::PATCH_MIN..body::LARGE).contains(&encoded)
+            && frame.pixels.len() <= 8_000_000
+        {
+            let source = if from_older {
+                &encoder.older
+            } else {
+                &encoder.saved
+            };
+            source
+                .as_deref()
+                .zip(encoder.represented.as_deref().or(previous))
+                .map(|(src, old)| {
+                    crate::progressive::after_copies(usize::from(w) * 4, old, src, &update.copies)
+                })
+        } else {
+            None
+        };
         // Use the regular frame API for the initial surface, small bitmaps,
         // and every frame when motion is disabled.
         let (data, mut prepared) = match encoder.surface {
@@ -397,7 +498,18 @@ impl Session {
             {
                 let seq = self.refine.lock().unwrap().next_seq();
                 let reference = encoder.represented.as_deref().unwrap_or(capture);
-                if redraw && body.prefer_clear(surface, self.dims, &frame.pixels, reference, seq) {
+                let overlay = recalled
+                    .as_deref()
+                    .or(redraw.then_some(reference))
+                    .and_then(|base| {
+                        body.prefer_overlay(surface, self.dims, &frame.pixels, base, seq)
+                    });
+                if let Some((count, next)) = overlay {
+                    clear_count = count;
+                    represented = next;
+                } else if redraw
+                    && body.prefer_clear(surface, self.dims, &frame.pixels, reference, seq)
+                {
                     clear_count = 1;
                     represented = None;
                 } else {
@@ -527,6 +639,10 @@ impl Session {
             resampled = represented.is_some(),
             from_older,
             slow_scroll,
+            follow_up = frame.follow_up,
+            replaced = frame.replaced,
+            pending_us = frame.pending_since.map_or(0, |t| started.saturating_duration_since(t).as_micros() as u64),
+            latest_us = frame.latest.map_or(0, |t| started.saturating_duration_since(t).as_micros() as u64),
             encode_us,
             total_us = started.elapsed().as_micros() as u64,
             clear = clear_seq.is_some(),
@@ -539,6 +655,7 @@ impl Session {
         }
         let queued = Instant::now();
         encoder.next_at = Some(queued + spacing(bytes, self.bitrate));
+        encoder.large = self.motion && bytes >= body::LARGE;
         encoder.ack_deadline = if self.motion {
             ack_wait(bytes, slow_scroll).map(|wait| queued + wait)
         } else {
@@ -583,6 +700,86 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_edit_requires_one_bounded_changed_region() {
+        let old = vec![0u8; 256 * 256 * 4];
+        let mut new = old.clone();
+        let small = |pixels: &[u8]| local_edit((256, 256), &old, pixels);
+        assert!(!small(&new));
+        new[4 * (63 * 256 + 63)] = 1;
+        new[4 * (126 * 256 + 126)] = 2;
+        assert!(small(&new));
+        new[4 * (127 * 256 + 63)] = 3;
+        assert!(!small(&new));
+        new[4 * (127 * 256 + 63)] = 0;
+        new[4 * (63 * 256 + 127)] = 4;
+        assert!(!small(&new));
+        assert!(!small(&new[4..]));
+        assert!(!local_edit((0, 0), &[], &[]));
+    }
+
+    #[test]
+    fn follow_up_requires_one_large_unacknowledged_frame_and_bitrate_credit() {
+        let now = Instant::now();
+        let ready = now + Duration::from_millis(130);
+        let mut encoder = Encoder {
+            next_at: Some(ready),
+            ack_deadline: Some(now + Duration::from_millis(900)),
+            previous: Some(vec![0; 4]),
+            large: true,
+            ..Encoder::default()
+        };
+        let mut queue = Queue {
+            pending: Some(Frame::default()),
+            ..Queue::default()
+        };
+        queue.recent.sent(1);
+        assert!(!queue.can_probe(&encoder, 1, ready));
+        queue.recent.acknowledged(1, false);
+        queue.recent.sent(2);
+        assert!(!queue.can_probe(&encoder, 1, now));
+        assert!(!queue.can_probe(&encoder, 2, ready));
+        assert!(!queue.can_probe(&encoder, 1, ready + Duration::from_secs(1)));
+        assert!(queue.can_probe(&encoder, 1, ready));
+        encoder.large = false;
+        assert!(!queue.can_probe(&encoder, 1, ready));
+        encoder.large = true;
+        queue.pending.as_mut().unwrap().repaint = true;
+        assert!(!queue.can_probe(&encoder, 1, ready));
+        queue.pending.as_mut().unwrap().repaint = false;
+        let frame = queue.pending.take().unwrap();
+        assert!(queue.finish_probe(frame, 0, false).is_none());
+        assert!(!queue.can_probe(&encoder, 1, ready));
+        queue.pending.as_mut().unwrap().inspected = false;
+        queue.recent.sent(3);
+        assert!(!queue.can_probe(&encoder, 1, ready));
+        queue.recent.acknowledged(3, false);
+        assert!(!queue.can_probe(&encoder, 1, ready));
+    }
+
+    #[test]
+    fn probe_never_replaces_a_new_capture_or_revives_a_paused_one() {
+        let frame = |v| Frame {
+            pixels: vec![v; 4],
+            ..Frame::default()
+        };
+        let mut queue = Queue {
+            pending: Some(frame(2)),
+            ..Queue::default()
+        };
+        assert!(queue.finish_probe(frame(1), 0, true).is_none());
+        assert!(queue.finish_probe(frame(1), 0, false).is_none());
+        assert_eq!(queue.pending.take().unwrap().pixels, [2; 4]);
+        queue.generation += 1;
+        assert!(queue.finish_probe(frame(2), 0, false).is_none());
+        assert!(queue.finish_probe(frame(2), 0, true).is_none());
+        assert!(queue.pending.is_none());
+        let picked = queue.finish_probe(frame(3), 1, true).unwrap();
+        assert!(picked.follow_up);
+        assert_eq!(picked.pixels, [3; 4]);
+        assert!(queue.pending.is_none());
+    }
+
+    #[test]
     fn credit_is_bounded_even_when_ironrdp_has_no_limit() {
         assert!(!credit_exhausted(63, false));
         assert!(credit_exhausted(64, false));
@@ -617,6 +814,8 @@ mod tests {
             assert!(session.queue.try_lock().is_err());
             let pending = guard.pending.as_ref().unwrap();
             assert_eq!(pending.pixels, [2; 4]);
+            assert_eq!(pending.replaced, 1);
+            assert!(pending.latest >= pending.pending_since);
             assert!(pending.repaint);
         }
         output.pause();

@@ -5,6 +5,7 @@
 //! A dropped capture therefore costs no decoder state or lost damage.
 
 mod motion;
+pub(crate) use motion::after_copies;
 
 use anyhow::{ensure, Result};
 use ironrdp_egfx::pdu::SurfaceToSurfacePdu;
@@ -19,6 +20,64 @@ use ironrdp_pdu::codecs::rfx::progressive::{
 use ironrdp_pdu::codecs::rfx::RfxRectangle;
 
 const TILE: usize = TILE_DIM as usize;
+
+// Fragmented scrolls can leave a few narrow runs per text row. The
+// larger allowance only applies after copies and a costly bitmap.
+pub(crate) const MAX_REPAIRS: usize = 24;
+pub(crate) const MAX_LARGE_REPAIRS: usize = 32;
+
+// A sparse overlay may touch most tiles but only a small part of the
+// desktop. Bound the full comparison independently of the repair budget.
+pub(crate) fn overlay_strips(
+    (width, height): (u16, u16),
+    reference: &[u8],
+    pixels: &[u8],
+    restored: bool,
+) -> Option<(Vec<RfxRectangle>, Option<Vec<u8>>)> {
+    let count = usize::from(width) * usize::from(height);
+    if !(128 * 1024..=2_000_000).contains(&count)
+        || width > 4096
+        || height > 4096
+        || reference.len() != count * 4
+        || pixels.len() != reference.len()
+    {
+        return None;
+    }
+    let screen = RfxRectangle {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    let stride = usize::from(width) * 4;
+    let runs = [screen];
+    let fits = |strips: &[RfxRectangle]| {
+        let painted = area(strips);
+        strips.len() > 1 && painted <= 128 * 1024 && painted * 3 <= count as u64
+    };
+    if !restored {
+        if let Some((strips, _)) = motion::scan_strips(stride, reference, pixels, &runs, false) {
+            if fits(&strips) {
+                return Some((strips, None));
+            }
+        }
+    }
+    let (strips, skipped) = motion::scan_strips(stride, reference, pixels, &runs, true)?;
+    if skipped < 4096 || !fits(&strips) || area(&strips) < 4096 {
+        return None;
+    }
+    // The actual client image retains the old samples wherever we did
+    // not paint. Preserve them for later scrolls, saves and comparisons.
+    let mut represented = reference.to_vec();
+    for r in &strips {
+        for y in r.y..r.y + r.height {
+            let i = usize::from(y) * stride + usize::from(r.x) * 4;
+            let line = i..i + usize::from(r.width) * 4;
+            represented[line.clone()].copy_from_slice(&pixels[line]);
+        }
+    }
+    Some((strips, Some(represented)))
+}
 
 // Matches MAX_REGION_CLIPPING_WORK in ironrdp_graphics::progressive.
 const MAX_REGION_CLIPPING_WORK: u64 = 1 << 20;
