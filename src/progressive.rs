@@ -26,6 +26,19 @@ const TILE: usize = TILE_DIM as usize;
 pub(crate) const MAX_REPAIRS: usize = 24;
 pub(crate) const MAX_LARGE_REPAIRS: usize = 32;
 
+// Permit one larger host-side motion reference for Retina frames. Keep
+// the two offscreen client surfaces and whole-image trials at the old cap.
+pub(crate) const SMALL_FRAME_BYTES: usize = 8_000_000;
+pub(crate) const MAX_REFERENCE_BYTES: usize = 16_000_000;
+
+pub(crate) fn overlay_pixel_limit(frame_bytes: usize) -> usize {
+    if frame_bytes > SMALL_FRAME_BYTES {
+        512 * 1024
+    } else {
+        128 * 1024
+    }
+}
+
 // A sparse overlay may touch most tiles but only a small part of the
 // desktop. Bound the full comparison independently of the repair budget.
 pub(crate) fn overlay_strips(
@@ -35,7 +48,7 @@ pub(crate) fn overlay_strips(
     restored: bool,
 ) -> Option<(Vec<RfxRectangle>, Option<Vec<u8>>)> {
     let count = usize::from(width) * usize::from(height);
-    if !(128 * 1024..=2_000_000).contains(&count)
+    if !(128 * 1024..=MAX_REFERENCE_BYTES / 4).contains(&count)
         || width > 4096
         || height > 4096
         || reference.len() != count * 4
@@ -53,7 +66,9 @@ pub(crate) fn overlay_strips(
     let runs = [screen];
     let fits = |strips: &[RfxRectangle]| {
         let painted = area(strips);
-        strips.len() > 1 && painted <= 128 * 1024 && painted * 3 <= count as u64
+        strips.len() > 1
+            && painted <= overlay_pixel_limit(pixels.len()) as u64
+            && painted * 3 <= count as u64
     };
     if !restored {
         if let Some((strips, _)) = motion::scan_strips(stride, reference, pixels, &runs, false) {

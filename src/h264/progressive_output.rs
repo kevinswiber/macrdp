@@ -70,7 +70,7 @@ fn local_edit((w, h): (u16, u16), before: &[u8], after: &[u8]) -> bool {
     if w == 0
         || h == 0
         || before.len() != after.len()
-        || after.len() > 8_000_000
+        || after.len() > crate::progressive::SMALL_FRAME_BYTES
         || stride.checked_mul(usize::from(h)) != Some(after.len())
     {
         return false;
@@ -458,7 +458,7 @@ impl Session {
         // All copies in this batch share the same offscreen source.
         let recalled = if restored
             && (body::PATCH_MIN..body::LARGE).contains(&encoded)
-            && frame.pixels.len() <= 8_000_000
+            && frame.pixels.len() <= crate::progressive::SMALL_FRAME_BYTES
         {
             let source = if from_older {
                 &encoder.older
@@ -523,7 +523,7 @@ impl Session {
         }
         let save = prepared.is_some()
             && previous.is_some()
-            && frame.pixels.len() <= 8_000_000
+            && frame.pixels.len() <= crate::progressive::SMALL_FRAME_BYTES
             // If we already have both views, keep them over a mixed screen.
             && !(restored && encoder.split_view && encoder.older.is_some())
             && (restored

@@ -167,14 +167,20 @@ impl Body {
             crate::progressive::MAX_REPAIRS
         };
         if (overlay.is_none() && !(PATCH_MIN..limit).contains(&current))
-            || pixels.len() > 8_000_000
+            || pixels.len() > crate::progressive::MAX_REFERENCE_BYTES
             || pixels.len() != usize::from(w) * usize::from(h) * 4
             || repairs.is_empty()
             || repairs.len() > max_repairs
         {
             return 0;
         }
-        let mut budget = if large { 512 } else { 128 } * 1024usize;
+        let mut budget = if overlay.is_some() {
+            crate::progressive::overlay_pixel_limit(pixels.len())
+        } else if large {
+            512 * 1024
+        } else {
+            128 * 1024
+        };
         let raw_limit = if large { 512 } else { 160 } * 1024;
         let mut encoder = ClearCodecEncoder::new();
         let mut raw = Vec::new();
@@ -244,7 +250,7 @@ impl Body {
     ) -> bool {
         let current = self.bytes();
         if current < 96 * 1024
-            || pixels.len() > 8_000_000
+            || pixels.len() > crate::progressive::SMALL_FRAME_BYTES
             || pixels.len() <= 1024 * 4
             || w > 4096
             || h > 4096
@@ -374,8 +380,16 @@ mod tests {
 
     #[test]
     fn sparse_overlay_round_trips_the_entire_screen_across_sequence_wrap() {
-        const W: usize = 613;
-        const H: usize = 337;
+        check_overlay::<613, 337>(24);
+    }
+
+    #[test]
+    fn retina_overlay_reconstructs_a_wide_selection_in_both_orientations() {
+        check_overlay::<2388, 1580>(120);
+        check_overlay::<1668, 2300>(120);
+    }
+
+    fn check_overlay<const W: usize, const H: usize>(height: usize) {
         let dims = (W as u16, H as u16);
         let old = [1, 2, 3, 255].repeat(W * H);
         let mut pixels = old.clone();
@@ -385,22 +399,35 @@ mod tests {
                     || x == W - 1
                     || y == 0
                     || y == H - 1
-                    || ((78..102).contains(&y) && (41..523).contains(&x))
-                    || (y == 138 && matches!(x, 35 | 68 | 161))
+                    || ((78..78 + height).contains(&y) && (41..W - 90).contains(&x))
+                    || (y == 114 + height && matches!(x, 35 | 68 | 161))
                 {
                     let offset = 4 * (y * W + x);
                     pixels[offset..offset + 3].copy_from_slice(&[128, (x / 16) as u8, y as u8]);
                 }
             }
         }
-        let mut body = Body::prepare(
-            4,
-            Update {
-                bitmap: Some(trial_bitmap(80_000)),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let prepare = |size| {
+            Body::prepare(
+                4,
+                Update {
+                    bitmap: Some(trial_bitmap(size)),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        if W == 2388 {
+            // This selection needs about 75 KB. A smaller saving must
+            // leave the original Progressive command intact.
+            let mut smaller = prepare(80_000);
+            let original = encode_vec(&*smaller.commands[0]).unwrap();
+            assert!(smaller
+                .prefer_overlay(4, dims, &pixels, &old, 254)
+                .is_none());
+            assert_eq!(encode_vec(&*smaller.commands[0]).unwrap(), original);
+        }
+        let mut body = prepare(if W > 1000 { 150_000 } else { 80_000 });
         assert!(body.bytes() >= LARGE);
         let (count, next) = body.prefer_overlay(4, dims, &pixels, &old, 254).unwrap();
         assert!(next.is_none());

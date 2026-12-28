@@ -332,7 +332,7 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   it to 0 to use the original Progressive output.
                           #   With motion enabled, vertical scrolls up to 256
                           #   pixels can reuse matching tiles. On screens up to
-                          #   two million pixels, shifts of 257–512 pixels need
+                          #   four million pixels, shifts of 257–512 pixels need
                           #   a strong vote and verified coverage of at least a
                           #   quarter of the damage. They must cover over 25%
                           #   more pixels than a competing short shift.
@@ -353,8 +353,12 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   pre-transition view until a 250 ms gap or recall.
                           #   After the first image, a redraw with no copies and
                           #   at least 48 KiB can use up to 24 lossless strips
-                          #   covering at most 131,072 pixels and a third of
-                          #   the display. This compares every changed row
+                          #   covering at most a third of the display. The limit
+                          #   is 131,072 repaired pixels up to two million screen
+                          #   pixels. Above two million and up to four million,
+                          #   the server groups 32-pixel spans and allows up to
+                          #   524,288 repaired pixels. It keeps the 160 KiB raw
+                          #   limit on the overlay. This compares every changed row
                           #   against the retained reference, for instance when
                           #   a thin focus border surrounds unchanged text.
                           #   When at least 4,096 edge pixels differ by at
@@ -388,6 +392,9 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   consumes one ClearCodec sequence number.
                           #   For a 1x desktop, omitting --virtual-display-hidpi
                           #   also avoids resampling a 2x backing display.
+                          #   To match a 200% client at Retina resolution, use
+                          #   --virtual-display --virtual-display-hidpi=auto.
+                          #   A 2388x1580 session then has 1194x790 UI points.
                           #   Client resolution negotiation remains available.
                           #   On fresh updates and scrolls of at least 262,144
                           #   dirty pixels, Progressive can use one fewer bit
@@ -395,7 +402,7 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   of a tile. Brightness detail, strong colour edges,
                           #   saved-view repairs and full repaints keep the original
                           #   quantization.
-                          #   Up to two million pixels, a scroll or partial
+                          #   Up to four million pixels, a scroll or partial
                           #   restore may also reuse a tile with
                           #   small edge variations from scaled capture. Before
                           #   codec loss the maximum RGB difference is 12/255 per
@@ -403,7 +410,9 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   is checked against its original source samples to
                           #   bound error across moves. The two saved views and
                           #   these samples cost up to three extra frames in host
-                          #   memory. A repaint clears all three. With working
+                          #   memory. Above two million pixels only the motion
+                          #   reference is kept (up to 16 MB). A repaint clears
+                          #   the retained images. With working
                           #   acknowledgements, keep the newest pending capture
                           #   while waiting up to 900 ms after frames of 48 KiB or
                           #   more. With one such frame outstanding, one edit

@@ -1,6 +1,6 @@
 //! Find one vertical displacement, then verify every pixel of each moved tile
 //! against the source material used for the last queued image.
-use super::{RfxRectangle, MAX_REGION_CLIPPING_WORK, TILE, TILE_DIM};
+use super::{RfxRectangle, MAX_REFERENCE_BYTES, MAX_REGION_CLIPPING_WORK, TILE, TILE_DIM};
 use ironrdp_egfx::pdu::{Point, SurfaceToSurfacePdu};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use std::collections::HashMap;
@@ -8,9 +8,6 @@ use std::collections::HashMap;
 const NEAR: usize = 256;
 const MAX_SHIFT: usize = 512;
 const MAX_COPIES: usize = 64;
-
-// At most 8 MB for the extra reference needed to bound resampling error.
-const MAX_REFERENCE_BYTES: usize = 8_000_000;
 
 #[derive(Hash, PartialEq, Eq)]
 enum Row<'a> {
@@ -60,12 +57,22 @@ pub(super) fn displacement(
         rows.clear();
         let x = i * TILE * 4;
         let end = (x + TILE * 4).min(stride);
-        for (y, line) in old.chunks_exact(stride).enumerate() {
-            let key = &line[x..end];
+        let mut source = old
+            .chunks_exact(stride)
+            .map(|line| &line[x..end])
+            .enumerate()
+            .peekable();
+        while let Some((y, key)) = source.next() {
+            // A run of identical lines makes both the pixels and their
+            // light/dark pattern ambiguous. Index the run just once.
+            let mut position = y;
+            while source.next_if(|(_, next)| *next == key).is_some() {
+                position = usize::MAX;
+            }
             let mut index = |key| {
                 rows.entry(key)
                     .and_modify(|pos| *pos = usize::MAX)
-                    .or_insert(y);
+                    .or_insert(position);
             };
             index(Row::Exact(key));
             if old.len() <= MAX_REFERENCE_BYTES {
@@ -76,6 +83,11 @@ pub(super) fn displacement(
         }
         for (y, line) in new.chunks_exact(stride).enumerate().step_by(4) {
             let key = &line[x..end];
+            // An exact match here either points to this row or is
+            // ambiguous. Neither outcome contributes a displacement.
+            if key == &old[y * stride + x..y * stride + end] {
+                continue;
+            }
             let Some(&from) = rows.get(&Row::Exact(key)).or_else(|| {
                 if old.len() <= MAX_REFERENCE_BYTES {
                     rows.get(&row_key(key))
@@ -473,7 +485,7 @@ pub(super) fn repairs(
 }
 
 // A selection and a thin focus border can touch the same columns on
-// different rows. Group changed 16-pixel blocks horizontally, then extend
+// different rows. Group changed blocks horizontally, then extend
 // identical spans down the screen. Always compare against the actual
 // reference after copies. Only a full overlay can opt into edge reuse.
 pub(super) fn scan_strips(
@@ -484,7 +496,13 @@ pub(super) fn scan_strips(
     reuse_edges: bool,
 ) -> Option<(Vec<RfxRectangle>, usize)> {
     let mut skipped = 0;
-    const BLOCK: usize = 16;
+    // Wider spans keep a scaled border and selection within the same
+    // command budget. The final bounds still trim unchanged margins.
+    let block = if before.len() > super::SMALL_FRAME_BYTES {
+        32
+    } else {
+        16
+    };
     let mut strips: Vec<RfxRectangle> = Vec::new();
     for r in runs {
         let left = usize::from(r.x);
@@ -513,8 +531,8 @@ pub(super) fn scan_strips(
                 }
                 Some(())
             };
-            for x in (left..right).step_by(BLOCK) {
-                let end = right.min(x + BLOCK);
+            for x in (left..right).step_by(block) {
+                let end = right.min(x + block);
                 let range = row + 4 * x..row + 4 * end;
                 if before[range.clone()] == after[range.clone()] {
                     continue;
@@ -527,7 +545,7 @@ pub(super) fn scan_strips(
                 }
                 // Keep a single blank block between glyphs in the same strip.
                 if let Some((start, last)) = span {
-                    if x - last < 2 * BLOCK {
+                    if x - last < 2 * block {
                         span = Some((start, end));
                         continue;
                     }
@@ -1072,6 +1090,44 @@ mod tests {
                 }
             }
             assert!(replay == next, "uncovered damage for shift {dy}");
+        }
+    }
+
+    #[test]
+    fn repeated_lines_cannot_vote_by_pixels_or_by_pattern() {
+        const STRIDE: usize = 64 * 4;
+        let dirty = [super::RfxRectangle {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 128,
+        }];
+        // Each bright mark has a unique column. Moving it up eight
+        // rows gives a vote unless its source line is ambiguous.
+        let mut old = vec![0; STRIDE * 128];
+        let mut new = old.clone();
+        for x in 0..8 {
+            let dst = x * 4 * STRIDE + x * 4;
+            let src = dst + 8 * STRIDE;
+            old[src..src + 4].fill(255);
+            new[dst..dst + 4].fill(255);
+        }
+        let shift = |before: &[u8], after: &[u8]| {
+            super::displacement(STRIDE, before, after, &dirty).map(|r| r.0)
+        };
+        for brightness in [255, 254] {
+            for x in 0..8 {
+                new[x * 4 * STRIDE + x * 4] = brightness;
+            }
+            assert_eq!(shift(&old, &new), Some(8));
+            for gap in [1, 2] {
+                let mut duplicate = old.clone();
+                for x in 0..8 {
+                    let row = (x * 4 + 8) * STRIDE;
+                    duplicate.copy_within(row..row + STRIDE, row + gap * STRIDE);
+                }
+                assert_eq!(shift(&duplicate, &new), None);
+            }
         }
     }
 
