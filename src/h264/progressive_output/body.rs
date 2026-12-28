@@ -177,7 +177,7 @@ impl Body {
         let mut budget = if overlay.is_some() {
             crate::progressive::overlay_pixel_limit(pixels.len())
         } else if large {
-            512 * 1024
+            crate::progressive::MAX_LARGE_REPAIR_PIXELS
         } else {
             128 * 1024
         };
@@ -734,7 +734,9 @@ mod tests {
             .decompress(&encode_vec(&*body.commands[0]).unwrap(), &mut decoded)
             .unwrap();
         let crop: Vec<_> = pixels
-            .chunks_exact(181 * 4)
+            .as_chunks::<{ 181 * 4 }>()
+            .0
+            .iter()
             .skip(9)
             .take(103)
             .flat_map(|row| row[17 * 4..169 * 4].iter().copied())
@@ -855,7 +857,7 @@ fn progressive_motion_replay() {
     let frame = |n: usize| {
         let mut pixels = std::fs::read(dir.join(format!("frame-{n}.bgra"))).unwrap();
         assert_eq!(pixels.len(), 1192 * 788 * 4);
-        for p in pixels.chunks_exact_mut(4) {
+        for p in pixels.as_chunks_mut::<4>().0 {
             assert_eq!(p[0], 255);
             p.reverse();
         }

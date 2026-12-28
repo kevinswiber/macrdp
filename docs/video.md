@@ -41,7 +41,9 @@ check the server log for the last applicable message.
 
 ### Enabling Progressive
 
-Set `ENABLE_PROGRESSIVE=1` in `config.env` or set the environment variable
+In the menu-bar app, open **Settings → Media** and turn on **RemoteFX
+Progressive for clients without H.264**. You can also set `ENABLE_PROGRESSIVE=1`
+in `config.env` or use the environment variable
 `MACRDP_ENABLE_PROGRESSIVE=1` before launching macrdp. This option defaults
 to off. It requires one screen, BGRA capture and TCP video. Any of
 `--multi-monitor`, `--capture-nv12` or `--udp-migrate-egfx` rules it out,
@@ -52,7 +54,8 @@ encode changed 64×64 tiles. Progressive sends only the first pass, so fine text
 may look softer. While the encoder is busy, macrdp keeps the most recent
 pending capture and compares it with the last image queued for transmission.
 
-To try the fork's additional optimizations, also set `PROGRESSIVE_MOTION=1`
+To try the fork's additional optimizations, turn on **Optimize scrolling and
+redraws** in the same pane or set `PROGRESSIVE_MOTION=1`
 in `config.env` or `MACRDP_PROGRESSIVE_MOTION=1` in the environment. It defaults
 to off and takes effect only during a Progressive session. The server can reuse
 matching rows during vertical scrolling, restore saved views and send small

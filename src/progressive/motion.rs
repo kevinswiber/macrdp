@@ -454,24 +454,30 @@ pub(super) fn split(
         .collect()
 }
 
-// Limit the extra comparisons even when the encoded result would be tiny.
-// The wire encoder enforces a second, tighter limit on the pixels sent.
+// After a scroll, the two edges of a tile run often include unchanged
+// margins. Allow one extra tile per run for comparison only. The trimmed
+// pixels must still fit the encoder's budget before trying ClearCodec.
 pub(super) fn repairs(
     stride: usize,
     before: &[u8],
     after: &[u8],
     runs: &[RfxRectangle],
+    copied: bool,
 ) -> Vec<RfxRectangle> {
-    if before.len() > MAX_REFERENCE_BYTES
-        || runs.len() > super::MAX_LARGE_REPAIRS
-        || super::area(runs) > 512 * 1024
-    {
+    if before.len() > MAX_REFERENCE_BYTES || runs.len() > super::MAX_LARGE_REPAIRS {
+        return Vec::new();
+    }
+    let padding = if copied { runs.len() * TILE * TILE } else { 0 };
+    if super::area(runs) > (super::MAX_LARGE_REPAIR_PIXELS + padding) as u64 {
         return Vec::new();
     }
     let trimmed: Vec<_> = runs
         .iter()
         .filter_map(|r| super::bounds(stride, before, after, r))
         .collect();
+    if super::area(&trimmed) > super::MAX_LARGE_REPAIR_PIXELS as u64 {
+        return Vec::new();
+    }
     split_sparse(stride, before, after, &trimmed)
         .or_else(|| {
             let area = super::area(&trimmed);
@@ -705,7 +711,7 @@ pub(super) fn reference(
     let mut pixels = after_copies(stride, old, copy_source, copies);
     // A trimmed scroll copy may overlap a repair. Comparing to the old
     // desktop here would miss a stationary pixel overwritten by that copy.
-    let bounds = repairs(stride, &pixels, new, residual);
+    let bounds = repairs(stride, &pixels, new, residual, !copies.is_empty());
     for r in residual {
         for row in r.y..r.y + r.height {
             let start = usize::from(row) * stride + usize::from(r.x) * 4;
@@ -814,6 +820,45 @@ mod tests {
     }
 
     #[test]
+    fn scroll_repairs_trim_tile_padding_before_enforcing_the_pixel_limit() {
+        // Eight 17-tile runs. Only 16 tiles per row have new pixels.
+        const STRIDE: usize = 1152 * 4;
+        let old = vec![0; STRIDE * 576];
+        let mut new = old.clone();
+        for row in new[64 * STRIDE..].as_chunks_mut::<STRIDE>().0 {
+            row[32 * 4..1056 * 4].fill(255);
+        }
+        let mut copy = crate::progressive::screen_copy(0, 0, 1152, 64);
+        copy.source_rectangle.top = 512;
+        copy.source_rectangle.bottom = 576;
+        let mut runs: Vec<_> = (64..576)
+            .step_by(64)
+            .map(|y| super::RfxRectangle {
+                x: 0,
+                y,
+                width: 1088,
+                height: 64,
+            })
+            .collect();
+        let check = |pixels: &[u8], runs: &[_], copies: &[_]| {
+            super::reference(STRIDE, &old, pixels, &old, copies, runs).1
+        };
+        let copies = [copy];
+        let trimmed = check(&new, &runs, &copies);
+        assert_eq!(trimmed.len(), 8);
+        assert!(trimmed.iter().all(|r| r.x == 32 && r.width == 1024));
+        assert!(check(&new, &runs, &[]).is_empty());
+
+        // A single extra column of damage breaks the final limit.
+        new[64 * STRIDE + 31 * 4] = 255;
+        assert!(check(&new, &runs, &copies).is_empty());
+        new[64 * STRIDE + 31 * 4] = 0;
+        // Even a compressible update must respect the comparison limit.
+        runs[0].width = 1152;
+        assert!(check(&new, &runs, &copies).is_empty());
+    }
+
+    #[test]
     fn sparse_repairs_rebuild_the_post_copy_image_including_both_edges() {
         const STRIDE: usize = 320 * 4;
         let mut before = vec![0; STRIDE * 96];
@@ -834,7 +879,7 @@ mod tests {
                 }
             }
         }
-        let rects = super::repairs(STRIDE, &before, &after, &[run]);
+        let rects = super::repairs(STRIDE, &before, &after, &[run], false);
         assert_eq!(rects.len(), 3);
         assert_eq!(super::super::area(&rects), 2 * 72 + 55 * 14 + 16 * 8);
         for r in rects {
@@ -864,7 +909,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                super::repairs(256 * 4, &before, &after, std::slice::from_ref(&run)),
+                super::repairs(256 * 4, &before, &after, std::slice::from_ref(&run), false),
                 std::slice::from_ref(&run)
             );
         }
@@ -885,7 +930,7 @@ mod tests {
         };
         let runs = [run(10, 5, 29, 20), run(40, 5, 40, 20)];
         assert_eq!(
-            super::repairs(80 * 4, &old, &new, &runs),
+            super::repairs(80 * 4, &old, &new, &runs, false),
             [run(11, 9, 27, 14)]
         );
     }
@@ -1006,17 +1051,17 @@ mod tests {
         let old = [30u8, 30, 30, 255].repeat(64 * 64);
         let matches = |a: &[u8], b: &[u8]| super::matches_tile(a, b, 256, 0, 0, 64, 64);
         let mut new = old.clone();
-        for p in new.chunks_exact_mut(4).take(128) {
+        for p in new.as_chunks_mut::<4>().0.iter_mut().take(128) {
             p[0] += 1;
         }
         assert!(!matches(&old, &new));
         let mut stripes = old;
-        for p in stripes.chunks_exact_mut(8) {
+        for p in stripes.as_chunks_mut::<8>().0 {
             p[4..7].fill(220);
         }
         for (count, index, delta) in [(1, 0, 1), (64, 3, 1), (64, 0, 13), (2048, 0, 4)] {
             let mut new = stripes.clone();
-            for p in new.chunks_exact_mut(8).take(count) {
+            for p in new.as_chunks_mut::<8>().0.iter_mut().take(count) {
                 p[index] = p[index].abs_diff(delta);
             }
             assert!(!matches(&stripes, &new));

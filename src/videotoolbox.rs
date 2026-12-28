@@ -1571,7 +1571,7 @@ mod tests {
         let stride = w * 4;
         for c in colors {
             let mut bgra = vec![0u8; stride * h];
-            for px in bgra.chunks_exact_mut(4) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&c);
             }
             let (mut y_s, mut cbcr_s) = (vec![0u8; w * h], vec![0u8; w * (h / 2)]);
@@ -1621,7 +1621,7 @@ mod tests {
         let stride = w * 4;
         for c in colors {
             let mut bgra = vec![0u8; stride * h];
-            for px in bgra.chunks_exact_mut(4) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&c);
             }
             let (mut y, mut cbcr) = (vec![0u8; w * h], vec![0u8; w * (h / 2)]);
@@ -1630,7 +1630,7 @@ mod tests {
             let mut back = Vec::new();
             nv12_full_range_to_bgra(&y, w, &cbcr, w, w, h, &mut back).expect("inverse conversion");
             assert_eq!(back.len(), stride * h);
-            for px in back.chunks_exact(4) {
+            for px in back.as_chunks::<4>().0 {
                 for ch in 0..3 {
                     let d = (i32::from(px[ch]) - i32::from(c[ch])).abs();
                     assert!(d <= 3, "channel {ch} of {c:?} came back as {px:?}");
@@ -1918,7 +1918,7 @@ mod tests {
         let stride = w * 4;
         for c in colors {
             let mut bgra = vec![0u8; stride * h];
-            for px in bgra.chunks_exact_mut(4) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&c);
             }
             let mut y_s = vec![0u8; w * h];
@@ -1962,7 +1962,7 @@ mod tests {
         let h: u16 = 240;
         let stride = usize::from(w) * 4;
         let mut frame = vec![0u8; stride * usize::from(h)];
-        for px in frame.chunks_exact_mut(4) {
+        for px in frame.as_chunks_mut::<4>().0 {
             px[0] = 0x33; // B
             px[1] = 0x77; // G
             px[2] = 0xcc; // R
@@ -2005,7 +2005,7 @@ mod tests {
         let mut out = Vec::new();
         for f in first..first + n {
             let mut frame = vec![0u8; stride * usize::from(h)];
-            for (i, px) in frame.chunks_exact_mut(4).enumerate() {
+            for (i, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 px[0] = ((i as u32 + f * 7) % 251) as u8;
                 px[1] = (f * 13 % 255) as u8;
                 px[2] = 0x40;

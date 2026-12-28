@@ -396,9 +396,10 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   in one ZGFX message. After ordered surface copies,
                           #   bitmaps from 48 KiB to below 256 KiB can use a
                           #   larger budget of 32 repairs and 524,288 pixels.
-                          #   It compares up to
-                          #   524,288 pixels against the post-copy image to trim
-                          #   unchanged margins. For up to 131,072 remaining
+                          #   To trim unchanged margins after a copy, it can
+                          #   compare one extra 64×64 tile per run (655,360
+                          #   pixels at most). The trimmed repairs must still
+                          #   fit the original limit. For up to 131,072 remaining
                           #   pixels, it can split along unchanged columns or
                           #   group changed spans on adjacent rows if
                           #   the pieces save at least a third of the area and

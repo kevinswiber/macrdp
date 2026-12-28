@@ -208,9 +208,9 @@ fn primary_screen_geometry() -> ((f64, f64), (f64, f64)) {
     args_override_self = true
 )]
 struct Args {
-    /// Address to bind. Defaults to loopback only — pass `0.0.0.0:3390`
-    /// explicitly to accept LAN connections. Port 3389 (the standard RDP
-    /// port) is privileged; 3390 is the unprivileged dev default.
+    /// Address to bind. Defaults to loopback only. To accept remote connections,
+    /// specify a local IP address or use `0.0.0.0:3390` for all IPv4 interfaces.
+    /// The standard RDP port (3389) works without root on macOS.
     #[arg(long, default_value = "127.0.0.1:3390")]
     bind: SocketAddr,
 
@@ -1920,7 +1920,7 @@ const _: () = assert!(AUTO_UNLOCK_MAX_SUBMISSIONS < 3);
 /// without touching the real shared [`AUTO_UNLOCK_SUBMISSIONS`] counter.
 fn try_reserve_submission(counter: &std::sync::atomic::AtomicU32, max: u32) -> bool {
     counter
-        .fetch_update(
+        .try_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
             |n| (n < max).then_some(n + 1),

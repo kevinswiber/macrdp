@@ -25,6 +25,7 @@ const TILE: usize = TILE_DIM as usize;
 // larger allowance only applies after copies and a costly bitmap.
 pub(crate) const MAX_REPAIRS: usize = 24;
 pub(crate) const MAX_LARGE_REPAIRS: usize = 32;
+pub(crate) const MAX_LARGE_REPAIR_PIXELS: usize = 512 * 1024;
 
 // Permit one larger host-side motion reference for Retina frames. Keep
 // the two offscreen client surfaces and whole-image trials at the old cap.
@@ -386,7 +387,7 @@ pub(crate) fn encode_update(
                 })
                 .min_by_key(|(_, _, fixup)| area(fixup));
             if let Some((id, reference, fixup)) = restore {
-                repairs = motion::repairs(stride, reference, bgra, &fixup);
+                repairs = motion::repairs(stride, reference, bgra, &fixup, false);
                 rects = fixup;
                 vec![screen_copy(id, surface, width, height)]
             } else {
@@ -417,7 +418,7 @@ pub(crate) fn encode_update(
                     (represented, repairs) =
                         motion::reference(stride, old, bgra, copy_source, &copies, &rects);
                 } else {
-                    repairs = motion::repairs(stride, old, bgra, &rects);
+                    repairs = motion::repairs(stride, old, bgra, &rects, false);
                 }
                 copies
             }
@@ -772,7 +773,7 @@ mod tests {
             for y in r.top..r.bottom {
                 let offset = usize::from(y % 64) * 64 * 4;
                 let expected = next[usize::from(y) * stride];
-                for px in tile.pixels[offset..offset + 256].chunks_exact(4) {
+                for px in tile.pixels[offset..offset + 256].as_chunks::<4>().0 {
                     assert!(
                         px[..3].iter().all(|&v| v.abs_diff(expected) <= 5),
                         "row {y}: {px:?} expected {expected}"
@@ -947,7 +948,7 @@ mod tests {
                 }]
             );
             let [b, g, r] = colors[usize::from(tile.y_idx * 2 + tile.x_idx)];
-            for px in tile.pixels.chunks_exact(4) {
+            for px in tile.pixels.as_chunks::<4>().0 {
                 for (&actual, expected) in px.iter().zip([r, g, b, 255]) {
                     assert!(
                         actual.abs_diff(expected) <= 2,
@@ -1189,7 +1190,7 @@ mod tests {
             let mut color = blink.clone();
             for row in 256..320 {
                 let start = row * 512 * 4;
-                for px in color[start..start + 64 * 4].chunks_exact_mut(4) {
+                for px in color[start..start + 64 * 4].as_chunks_mut::<4>().0 {
                     px.copy_from_slice(&[37, 112, 225, 255]);
                 }
             }

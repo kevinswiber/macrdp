@@ -2840,11 +2840,13 @@ async fn audio_waves_reach_the_client_over_the_static_channel() -> anyhow::Resul
             let feeder_sender = Arc::clone(&sender);
             let feeder = tokio::task::spawn_local(async move {
                 let wave = vec![7u8; 3528]; // 20 ms of 44.1 kHz 16-bit stereo
-                for ts in 0u32.. {
+                let mut timestamp = 0u32;
+                loop {
                     let tx = feeder_sender.lock().unwrap().clone();
                     if let Some(tx) = tx {
-                        let _ = tx.try_send((wave.clone(), ts * 20, None));
+                        let _ = tx.try_send((wave.clone(), timestamp, None));
                     }
+                    timestamp = timestamp.wrapping_add(20);
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
             });
@@ -3088,7 +3090,9 @@ async fn progressive_session(motion: bool) -> Result<()> {
                 assert_eq!(update.data.len(), 64 * 13 * 4);
                 assert!(update
                     .data
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .all(|p| p[..3].iter().all(|&v| v <= 2)));
                 received.origins.push((r.left, r.top));
                 return;
@@ -3101,7 +3105,7 @@ async fn progressive_session(motion: bool) -> Result<()> {
             }
             let is_patch = (1..=2).contains(&received.completed) && (r.left, r.top) == PATCH;
             let [b, g, red, a] = BGRA[usize::from(is_patch)];
-            for pixel in update.data.chunks_exact(4) {
+            for pixel in update.data.as_chunks::<4>().0 {
                 assert!(
                     pixel
                         .iter()
@@ -3157,8 +3161,9 @@ async fn progressive_session(motion: bool) -> Result<()> {
                 if frame == 1 {
                     for row in PATCH.1..PATCH.1 + TILE {
                         let start = usize::from(row) * stride + usize::from(PATCH.0) * 4;
-                        for pixel in
-                            pixels[start..start + usize::from(TILE) * 4].chunks_exact_mut(4)
+                        for pixel in pixels[start..start + usize::from(TILE) * 4]
+                            .as_chunks_mut::<4>()
+                            .0
                         {
                             pixel.copy_from_slice(&BGRA[1]);
                         }
@@ -3216,8 +3221,11 @@ async fn progressive_session(motion: bool) -> Result<()> {
                     match frame {
                         4 => {
                             for (y, row) in pixels.chunks_exact_mut(stride).enumerate() {
-                                for (x, p) in
-                                    row[..usize::from(w) * 4].chunks_exact_mut(4).enumerate()
+                                for (x, p) in row[..usize::from(w) * 4]
+                                    .as_chunks_mut::<4>()
+                                    .0
+                                    .iter_mut()
+                                    .enumerate()
                                 {
                                     let v = if (x * 13 + y * 7) % 29 < 8 { 230 } else { 20 };
                                     p.copy_from_slice(&[v, y as u8, (y / 4) as u8, 255]);
@@ -3231,7 +3239,7 @@ async fn progressive_session(motion: bool) -> Result<()> {
                         }
                         8 => {
                             screen_a = pixels.clone();
-                            for px in pixels.chunks_exact_mut(4) {
+                            for px in pixels.as_chunks_mut::<4>().0 {
                                 px[0] = !px[0];
                                 px[1] = !px[1];
                                 px[2] = !px[2];
@@ -3253,7 +3261,7 @@ async fn progressive_session(motion: bool) -> Result<()> {
                         16 => {
                             // A settled third view, followed by a rapid A / C switch.
                             tokio::time::sleep(Duration::from_millis(270)).await;
-                            for px in pixels.chunks_exact_mut(4) {
+                            for px in pixels.as_chunks_mut::<4>().0 {
                                 px[0] ^= 0x55;
                                 px[1] ^= 0xaa;
                             }
@@ -3366,7 +3374,7 @@ async fn progressive_session(motion: bool) -> Result<()> {
                         stride = usize::from(w) * 4;
                         pixels = BGRA[0].repeat(usize::from(w) * usize::from(h));
                         for (y, row) in pixels.chunks_exact_mut(stride).enumerate() {
-                            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                                 if (x + y * 3) % 17 < 6 {
                                     px.copy_from_slice(&BGRA[1]);
                                 }
@@ -3401,10 +3409,12 @@ async fn progressive_session(motion: bool) -> Result<()> {
                                 let start =
                                     (usize::from(r.top) + y) * stride + usize::from(r.left) * 4;
                                 for (px, rgba) in pixels[start..start + row_len]
-                                    .chunks_exact(4)
-                                    .zip(line.chunks_exact(4))
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .zip(line.as_chunks::<4>().0)
                                 {
-                                    assert_eq!([px[2], px[1], px[0], 255], rgba);
+                                    assert_eq!([px[2], px[1], px[0], 255], *rgba);
                                 }
                             }
                         }
