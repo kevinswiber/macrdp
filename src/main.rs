@@ -214,6 +214,11 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:3390")]
     bind: SocketAddr,
 
+    /// Wait for the configured local IP at login, retrying only address-not-available
+    /// errors. Never fall back to another address. TCP listener only.
+    #[arg(long, conflicts_with = "relay_socket")]
+    wait_for_address: bool,
+
     /// Desktop width in pixels. Defaults to the primary display's native width
     /// (queried via ScreenCaptureKit). Overriding to a non-native size makes
     /// SCK scale internally. Single-screen bitmap updates then compare output
@@ -343,6 +348,11 @@ struct Args {
     /// management on.
     #[arg(long)]
     allow_sleep: bool,
+
+    /// Keep the Mac and its displays awake only while serving a connected
+    /// client. Otherwise let normal idle power management apply. macOS only.
+    #[arg(long, conflicts_with = "allow_sleep")]
+    keep_awake_while_connected: bool,
 
     /// Attach a headless virtual display at --width × --height and serve
     /// THAT to the RDP client instead of mirroring the user's primary
@@ -2904,6 +2914,12 @@ fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
     let mut argv: Vec<String> = vec!["macrdp".to_string()];
     argv.push("--bind".into());
     argv.push(get("BIND", "127.0.0.1:3390"));
+    if on("WAIT_FOR_ADDRESS", false) {
+        argv.push("--wait-for-address".into());
+    }
+    if on("KEEP_AWAKE_WHILE_CONNECTED", false) {
+        argv.push("--keep-awake-while-connected".into());
+    }
 
     // USERNAME defaults to $USER, matching the wrapper.
     let username = cfg
@@ -3410,6 +3426,7 @@ const CONFIG_KEYS: &[&str] = &[
     "HEALTHCHECK_TIMEOUT_SECS",
     "HEALTH_CHECK",
     "HIDPI",
+    "KEEP_AWAKE_WHILE_CONNECTED",
     "KEYBOARD_LAYOUT",
     "LOCK_ON_DISCONNECT",
     "LOCK_ON_DISCONNECT_DELAY_MS",
@@ -3450,6 +3467,7 @@ const CONFIG_KEYS: &[&str] = &[
     "VD_HIDPI",
     "VD_WIDTH",
     "VIRTUAL_DISPLAY",
+    "WAIT_FOR_ADDRESS",
 ];
 
 /// Deprecated `config.env` keys and what to use instead (docs/compatibility.md,
@@ -4036,7 +4054,7 @@ async fn async_main() -> Result<()> {
     let permission_activity = permissions::ActivityHook::default();
     #[cfg(target_os = "macos")]
     {
-        if !args.allow_sleep {
+        if !args.allow_sleep && !args.keep_awake_while_connected {
             prevent_sleep();
         }
         permissions::start(
@@ -4846,6 +4864,10 @@ async fn async_main() -> Result<()> {
         hooks.push(Box::new(gfx));
     }
     hooks.push(Box::new(display_awake::AwakeHook));
+    #[cfg(target_os = "macos")]
+    if args.keep_awake_while_connected {
+        hooks.push(Box::new(display_awake::SessionAwake::default()));
+    }
     if let Some(activity) = &lock_activity {
         hooks.push(Box::new(lock_activity::ActivityHook(Arc::clone(activity))));
     }
@@ -5120,13 +5142,6 @@ async fn async_main() -> Result<()> {
         domain: None,
     }));
 
-    info!(
-        addr = %args.bind,
-        user = %username,
-        "macrdp listening — connect with: mstsc / xfreerdp at port {} as {}",
-        args.bind.port(),
-        username,
-    );
     // How soon a connection whose network is gone is dropped (TCP_DROP_SECS).
     // On by default only with lock-on-disconnect in effect (it needs a blanking
     // mode): there a dead connection keeps the Mac from locking. A blanking mode
@@ -5160,11 +5175,23 @@ async fn async_main() -> Result<()> {
     let mut tcp_source = match relay_source {
         Some(_) => None,
         None => Some(tcp_drop::TcpDropSource::new(
-            ironrdp_server::TcpConnectionSource::bind(args.bind)
-                .with_context(|| format!("bind {}", args.bind))?,
+            tcp_drop::bind_listener(
+                args.bind,
+                args.wait_for_address,
+                ironrdp_server::TcpConnectionSource::bind,
+            )
+            .await
+            .with_context(|| format!("bind {}", args.bind))?,
             tcp_drop,
         )),
     };
+    info!(
+        addr = %args.bind,
+        user = %username,
+        "macrdp listening — connect with: mstsc / xfreerdp at port {} as {}",
+        args.bind.port(),
+        username,
+    );
     let serve = async {
         match (relay_source.as_mut(), tcp_source.as_mut()) {
             (Some(source), _) => server.serve(source).await,
@@ -5440,6 +5467,28 @@ mod config_tests {
         assert!(args.keychain);
         // EXTRA_FLAGS is parsed as real CLI tokens.
         assert_eq!(args.fps, Some(30));
+    }
+
+    #[test]
+    fn login_agent_config_is_opt_in_and_rejects_conflicting_flags() {
+        for enabled in [false, true] {
+            let cfg = if enabled {
+                "KEEP_AWAKE_WHILE_CONNECTED=1\nWAIT_FOR_ADDRESS=1"
+            } else {
+                ""
+            };
+            let p = write_temp("agent", cfg);
+            let args = args_from_config(&p).unwrap();
+            fs::remove_file(&p).ok();
+            assert_eq!(args.keep_awake_while_connected, enabled);
+            assert_eq!(args.wait_for_address, enabled);
+        }
+        use clap::Parser;
+        assert!(
+            Args::try_parse_from(["macrdp", "--allow-sleep", "--keep-awake-while-connected"])
+                .is_err()
+        );
+        assert!(Args::try_parse_from(["macrdp", "--relay-socket", "--wait-for-address"]).is_err());
     }
 
     #[test]

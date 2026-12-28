@@ -15,6 +15,16 @@ RUST_LOG=debug cargo run       # crank logging for troubleshooting
 Useful CLI flags (see `src/main.rs::Args` for the full set):
 ```
 --bind 0.0.0.0:3390       # listen address
+--wait-for-address        # Retry a missing local TCP address every three seconds.
+                          #   WAIT_FOR_ADDRESS=1. Port conflicts still fail.
+                          #   Incompatible with --relay-socket.
+--keep-awake-while-connected
+                          # Hold off idle display and system sleep during a served
+                          #   session only. KEEP_AWAKE_WHILE_CONNECTED=1. macOS.
+                          #   Cannot wake a sleeping Mac. Mutually exclusive with
+                          #   --allow-sleep. By default the server prevents idle
+                          #   sleep for its entire lifetime.
+--allow-sleep             # Leave normal idle sleep enabled even during a session.
 --username NAME           # default: $USER
 --password PASS           # avoid the interactive prompt (logs are warned)
 --password-file PATH      # read the password from a file (not visible in `ps`); the file
