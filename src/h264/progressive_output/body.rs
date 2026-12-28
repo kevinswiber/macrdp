@@ -380,16 +380,21 @@ mod tests {
 
     #[test]
     fn sparse_overlay_round_trips_the_entire_screen_across_sequence_wrap() {
-        check_overlay::<613, 337>(24);
+        let fixtures =
+            std::env::var_os("MACRDP_PROGRESSIVE_FIXTURES").map(std::path::PathBuf::from);
+        check_overlay::<613, 337>(24, fixtures.as_deref());
     }
 
     #[test]
     fn retina_overlay_reconstructs_a_wide_selection_in_both_orientations() {
-        check_overlay::<2388, 1580>(120);
-        check_overlay::<1668, 2300>(120);
+        check_overlay::<2388, 1580>(120, None);
+        check_overlay::<1668, 2300>(120, None);
     }
 
-    fn check_overlay<const W: usize, const H: usize>(height: usize) {
+    fn check_overlay<const W: usize, const H: usize>(
+        height: usize,
+        fixtures: Option<&std::path::Path>,
+    ) {
         let dims = (W as u16, H as u16);
         let old = [1, 2, 3, 255].repeat(W * H);
         let mut pixels = old.clone();
@@ -438,6 +443,13 @@ mod tests {
             .unwrap();
         let mut cursor = ironrdp_core::ReadCursor::new(&raw);
         let mut decoder = ironrdp_graphics::clearcodec::ClearCodecDecoder::new();
+        // Export the actual ClearCodec payloads after ZGFX and EGFX decoding.
+        // FreeRDP must reproduce the same pixels across the 255 -> 0 wrap.
+        let mut rects = String::new();
+        if let Some(dir) = fixtures {
+            std::fs::write(dir.join("before.bgra"), &old).unwrap();
+            std::fs::write(dir.join("after.bgra"), &pixels).unwrap();
+        }
         let mut replay = old;
         for i in 0..count {
             let GfxPdu::WireToSurface1(pdu) = ironrdp_core::decode_cursor(&mut cursor).unwrap()
@@ -448,6 +460,11 @@ mod tests {
             assert_eq!(pdu.codec_id, Codec1Type::ClearCodec);
             assert_eq!(pdu.bitmap_data[1], 254u8.wrapping_add(i as u8));
             let r = pdu.destination_rectangle;
+            if let Some(dir) = fixtures {
+                use std::fmt::Write;
+                writeln!(rects, "{} {} {} {}", r.left, r.top, r.right, r.bottom).unwrap();
+                std::fs::write(dir.join(format!("repair-{i}.clear")), &pdu.bitmap_data).unwrap();
+            }
             let width = r.right - r.left;
             let decoded = decoder
                 .decode(&pdu.bitmap_data, width, r.bottom - r.top)
@@ -459,6 +476,9 @@ mod tests {
         }
         assert!(cursor.is_empty());
         assert!(replay == pixels);
+        if let Some(dir) = fixtures {
+            std::fs::write(dir.join("repairs.txt"), rects).unwrap();
+        }
     }
 
     #[test]

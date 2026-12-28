@@ -1074,6 +1074,90 @@ mod tests {
         assert_eq!(tiles.len(), 1);
     }
 
+    // Continue the independent decoder's session after panel, caret and swatch.
+    // A 13-pixel scroll ends inside a tile. Exercise both the offset at the
+    // bottom and the overlapping copies in reverse order on the way back.
+    #[test]
+    fn synthetic_scroll_and_sparse_updates() {
+        const STRIDE: usize = 512 * 4;
+        let dir = std::env::var_os("MACRDP_PROGRESSIVE_FIXTURES").map(std::path::PathBuf::from);
+        let save = |name: &str, data: &[u8]| {
+            if let Some(dir) = &dir {
+                std::fs::write(dir.join(name), data).unwrap();
+            }
+        };
+        let rows: Vec<u8> = (0..320)
+            .flat_map(|y| {
+                let v = 32 + (y % 192) as u8;
+                [v, v, v, 255].repeat(512)
+            })
+            .collect();
+        save(
+            "rows.rfx",
+            &encode(512, 320, &rows, None, 3).unwrap().unwrap(),
+        );
+        let mut scrolled = rows.clone();
+        scrolled.copy_within(13 * STRIDE.., 0);
+        for (i, row) in scrolled[307 * STRIDE..]
+            .as_chunks_mut::<STRIDE>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            // Vary each exposed row so an off-by-one in tile padding is visible.
+            for pixel in row.as_chunks_mut::<4>().0 {
+                pixel[..3].fill(12 + 18 * i as u8);
+            }
+        }
+        let motion = || {
+            Some(Motion {
+                surface: 1,
+                ..Default::default()
+            })
+        };
+        for (name, index, old, new, strip) in [
+            ("up", 4, &rows, &scrolled, 307..320),
+            ("down", 5, &scrolled, &rows, 0..13),
+        ] {
+            let update = encode_update(512, 320, new, Some(old), index, motion()).unwrap();
+            assert!(!update.copies.is_empty());
+            let mut moves = String::new();
+            let mut replay = old.clone();
+            for copy in update.copies {
+                use std::fmt::Write;
+                let r = copy.source_rectangle;
+                assert_eq!(
+                    (copy.source_surface_id, copy.destination_surface_id),
+                    (1, 1)
+                );
+                assert_eq!(copy.destination_points.len(), 1);
+                let dst = &copy.destination_points[0];
+                assert_eq!((r.left, r.right, dst.x), (0, 512, 0));
+                let (start, end, to) = (r.top as usize, r.bottom as usize, dst.y as usize);
+                replay.copy_within(start * STRIDE..end * STRIDE, to * STRIDE);
+                writeln!(moves, "{start} {end} {to}").unwrap();
+            }
+            let patch = strip.start * STRIDE..strip.end * STRIDE;
+            replay[patch.clone()].copy_from_slice(&new[patch]);
+            assert!(replay == *new);
+            save(&format!("{name}.rows"), moves.as_bytes());
+            save(&format!("{name}.rfx"), &update.bitmap.unwrap());
+        }
+
+        // Two distant tiles. The area between them must remain untouched.
+        let mut sparse = rows.clone();
+        for (x, y) in [(9, 21), (490, 284)] {
+            for row in y..y + 12 {
+                let i = row * STRIDE + x * 4;
+                sparse[i..i + 3].fill(0);
+            }
+        }
+        let update = encode_update(512, 320, &sparse, Some(&rows), 6, motion()).unwrap();
+        assert!(update.copies.is_empty());
+        assert_eq!(update.repairs.len(), 2);
+        save("sparse.rfx", &update.bitmap.unwrap());
+    }
+
     #[test]
     fn synthetic_ui_payload_sizes() {
         // Text-like strokes on a gently shaded panel and a blinking caret.
