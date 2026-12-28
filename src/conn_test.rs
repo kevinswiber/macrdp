@@ -1332,9 +1332,14 @@ fn build_test_server_with_gfx(port: u16, gfx: crate::h264::Gfx) -> RdpServer {
 
 #[cfg(target_os = "macos")] // crate::h264 is macOS-only
 fn test_gfx() -> crate::h264::Gfx {
+    test_gfx_at(crate::capture::SharedDesktopSize::new(1024, 768))
+}
+
+#[cfg(target_os = "macos")]
+fn test_gfx_at(size: crate::capture::SharedDesktopSize) -> crate::h264::Gfx {
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
     crate::h264::Gfx::new(
-        crate::capture::SharedDesktopSize::new(1024, 768),
+        size,
         30,
         5_000_000,
         2.0,
@@ -2992,4 +2997,444 @@ async fn a_client_without_avc_is_declined_and_stays_connected() -> anyhow::Resul
     assert!(!ready);
     assert!(still_served, "the declined client's connection ended");
     Ok(())
+}
+
+/// Exercise the non-AVC graphics path all the way through DRDYNVC, including
+/// the real client's Progressive decoder and its EndFrame acknowledgement.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn progressive_client_decodes_a_desktop_and_one_changed_tile() -> Result<()> {
+    progressive_session(false).await
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn progressive_motion_client_decodes_copies_redraw_restore_and_rotation() -> Result<()> {
+    progressive_session(true).await
+}
+
+#[cfg(target_os = "macos")]
+async fn progressive_session(motion: bool) -> Result<()> {
+    use ironrdp_dvc::DrdynvcClient;
+    use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler};
+    use ironrdp_egfx::pdu::{CapabilitiesV104Flags, CapabilitySet, WireToSurface2Pdu};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    const WIDTH: u16 = 1024;
+    const HEIGHT: u16 = 768;
+    const TILE: u16 = 64;
+    const PATCH: (u16, u16) = (3 * TILE, 7 * TILE);
+    const BGRA: [[u8; 4]; 2] = [[30, 110, 215, 255], [227, 20, 35, 255]];
+
+    #[derive(Default)]
+    struct Received {
+        confirmed: bool,
+        completed: usize,
+        payloads: Vec<usize>,
+        lossless: Vec<(ironrdp_pdu::geometry::ExclusiveRectangle, Vec<u8>)>,
+        origins: Vec<(u16, u16)>,
+        moves: Vec<i32>,
+        screens: Vec<(u16, u16)>,
+    }
+    struct Client(Arc<Mutex<Received>>);
+    impl GraphicsPipelineHandler for Client {
+        fn capabilities(&self) -> Vec<CapabilitySet> {
+            vec![CapabilitySet::V10_4 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED,
+            }]
+        }
+
+        fn on_capabilities_confirmed(&mut self, caps: &CapabilitySet) {
+            assert_eq!(caps, &self.capabilities()[0]);
+            self.0.lock().unwrap().confirmed = true;
+        }
+
+        fn on_wire_to_surface2(&mut self, pdu: &WireToSurface2Pdu) {
+            self.0.lock().unwrap().payloads.push(pdu.bitmap_data.len());
+        }
+
+        fn on_surface_to_surface(&mut self, pdu: &ironrdp_egfx::pdu::SurfaceToSurfacePdu) {
+            let mut received = self.0.lock().unwrap();
+            assert!(
+                received.origins.is_empty(),
+                "copy must precede residual tiles"
+            );
+            if pdu.source_surface_id != pdu.destination_surface_id {
+                received
+                    .screens
+                    .push((pdu.source_surface_id, pdu.destination_surface_id));
+                return;
+            }
+            assert_eq!(pdu.destination_points.len(), 1);
+            let point = &pdu.destination_points[0];
+            assert_eq!(point.x, pdu.source_rectangle.left);
+            received
+                .moves
+                .push(i32::from(pdu.source_rectangle.top) - i32::from(point.y));
+        }
+
+        fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
+            let mut received = self.0.lock().unwrap();
+            let r = &update.destination_rectangle;
+            if update.codec_id == ironrdp_egfx::pdu::Codec1Type::ClearCodec {
+                assert!(received.completed >= 20);
+                received.lossless.push((r.clone(), update.data.clone()));
+                return;
+            }
+            if received.completed == 6 {
+                // Reverse scroll exposes only a 13-row strip.
+                assert_eq!((r.right - r.left, r.top, r.bottom), (TILE, 0, 13));
+                assert_eq!(update.data.len(), 64 * 13 * 4);
+                assert!(update
+                    .data
+                    .chunks_exact(4)
+                    .all(|p| p[..3].iter().all(|&v| v <= 2)));
+                received.origins.push((r.left, r.top));
+                return;
+            }
+            assert_eq!((r.right - r.left, r.bottom - r.top), (TILE, TILE));
+            assert_eq!(update.data.len(), usize::from(TILE).pow(2) * 4);
+            if received.completed >= 4 {
+                received.origins.push((r.left, r.top));
+                return;
+            }
+            let is_patch = (1..=2).contains(&received.completed) && (r.left, r.top) == PATCH;
+            let [b, g, red, a] = BGRA[usize::from(is_patch)];
+            for pixel in update.data.chunks_exact(4) {
+                assert!(
+                    pixel
+                        .iter()
+                        .zip([red, g, b, a])
+                        .all(|(&actual, expected)| actual.abs_diff(expected) <= 2),
+                    "wrong decoded color {pixel:?} at {r:?}"
+                );
+            }
+            received.origins.push((r.left, r.top));
+        }
+
+        fn on_frame_complete(&mut self, _frame_id: u32) {
+            self.0.lock().unwrap().completed += 1;
+        }
+    }
+
+    init_tracing();
+    let size = crate::capture::SharedDesktopSize::new(WIDTH, HEIGHT);
+    let gfx = test_gfx_at(size.clone())
+        .with_progressive(true)
+        .with_progressive_motion(motion);
+    let mut server = build_test_server_with_gfx(0, gfx.clone());
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run_connection(server_io).await;
+            });
+            let received = Arc::new(Mutex::new(Received::default()));
+            let client = GraphicsPipelineClient::new(Box::new(Client(received.clone())), None);
+            let mut config = client_config(WIDTH, HEIGHT);
+            config.support_dyn_vc_gfx_protocol = true;
+            let (result, mut framed) = connect_client_with_setup(client_io, config, |c| {
+                c.with_static_channel(DrdynvcClient::new().with_dynamic_channel(client))
+            })
+            .await?;
+            let mut channels = result.static_channels;
+            pump_until(
+                &mut framed,
+                &mut channels,
+                result.user_channel_id,
+                Duration::from_secs(10),
+                || received.lock().unwrap().confirmed,
+                "EGFX confirmation with AVC disabled",
+            )
+            .await?;
+            assert!(gfx.pipeline_ready());
+
+            // Include capture row padding to exercise the server's repacking.
+            let mut stride = usize::from(WIDTH) * 4 + 16;
+            let mut pixels = BGRA[0].repeat(stride / 4 * usize::from(HEIGHT));
+            for frame in 0..4 {
+                if frame == 1 {
+                    for row in PATCH.1..PATCH.1 + TILE {
+                        let start = usize::from(row) * stride + usize::from(PATCH.0) * 4;
+                        for pixel in
+                            pixels[start..start + usize::from(TILE) * 4].chunks_exact_mut(4)
+                        {
+                            pixel.copy_from_slice(&BGRA[1]);
+                        }
+                    }
+                } else if frame == 2 {
+                    // A client restore on a completely static screen. The
+                    // retained pixels must repaint even with an empty diff.
+                    gfx.pause_progressive();
+                    assert!(!gfx.progressive_repaint_pending(false));
+                    assert!(gfx.progressive_repaint_pending(true));
+                } else if frame == 3 {
+                    // Keep the confirmed graphics channel across a rotation.
+                    size.set(HEIGHT, WIDTH);
+                    gfx.reset_for_live_resize();
+                    stride = usize::from(HEIGHT) * 4 + 16;
+                    pixels = BGRA[0].repeat(stride / 4 * usize::from(WIDTH));
+                }
+                let (w, h) = size.get();
+                let expected: Vec<_> = if frame == 1 {
+                    vec![PATCH]
+                } else {
+                    (0..w)
+                        .step_by(64)
+                        .flat_map(|x| (0..h).step_by(64).map(move |y| (x, y)))
+                        .collect()
+                };
+                assert!(gfx.submit_bgra(&pixels, stride, false, false)?);
+                assert!(!gfx.progressive_repaint_pending(false));
+                pump_until(
+                    &mut framed,
+                    &mut channels,
+                    result.user_channel_id,
+                    Duration::from_secs(15),
+                    || received.lock().unwrap().completed > frame,
+                    "Progressive EndFrame",
+                )
+                .await?;
+                let mut state = received.lock().unwrap();
+                state.origins.sort_unstable();
+                assert!(state.moves.is_empty());
+                assert_eq!(state.origins, expected);
+                state.origins.clear();
+                assert_eq!(state.payloads.len(), frame + 1);
+            }
+            if motion {
+                // On the rotated surface, send a large structured redraw, a
+                // copy-only scroll, a reverse scroll with newly exposed rows,
+                // and a forced repaint. Use padded capture rows throughout.
+                let (w, h) = size.get();
+                let mut screen_a = Vec::new();
+                let mut screen_b = Vec::new();
+                let mut slots = None;
+                let mut screen_c = Vec::new();
+                for frame in 4..20 {
+                    match frame {
+                        4 => {
+                            for (y, row) in pixels.chunks_exact_mut(stride).enumerate() {
+                                for (x, p) in
+                                    row[..usize::from(w) * 4].chunks_exact_mut(4).enumerate()
+                                {
+                                    let v = if (x * 13 + y * 7) % 29 < 8 { 230 } else { 20 };
+                                    p.copy_from_slice(&[v, y as u8, (y / 4) as u8, 255]);
+                                }
+                            }
+                        }
+                        5 => pixels.copy_within(64 * stride.., 0),
+                        6 => {
+                            pixels.copy_within(..(usize::from(h) - 13) * stride, 13 * stride);
+                            pixels[..13 * stride].fill(0);
+                        }
+                        8 => {
+                            screen_a = pixels.clone();
+                            for px in pixels.chunks_exact_mut(4) {
+                                px[0] = !px[0];
+                                px[1] = !px[1];
+                                px[2] = !px[2];
+                            }
+                            screen_b = pixels.clone();
+                        }
+                        9 | 12 | 14 | 17 => {
+                            pixels.clone_from(&screen_a);
+                            pixels[0] = 51; // one exposed tile must be corrected after recall
+                        }
+                        10 | 15 => pixels.clone_from(&screen_b),
+                        13 => {
+                            // The top half returns to B, apart from one changed
+                            // tile. The bottom half must stay on A.
+                            let end = usize::from(h / 2) * stride;
+                            pixels[..end].copy_from_slice(&screen_b[..end]);
+                            pixels[0] = 99;
+                        }
+                        16 => {
+                            // A settled third view, followed by a rapid A / C switch.
+                            tokio::time::sleep(Duration::from_millis(270)).await;
+                            for px in pixels.chunks_exact_mut(4) {
+                                px[0] ^= 0x55;
+                                px[1] ^= 0xaa;
+                            }
+                            screen_c = pixels.clone();
+                        }
+                        18 => pixels.clone_from(&screen_c),
+                        _ => {
+                            gfx.pause_progressive();
+                            assert!(gfx.progressive_repaint_pending(true));
+                        }
+                    }
+                    assert!(gfx.submit_bgra(&pixels, stride, false, false)?);
+                    pump_until(
+                        &mut framed,
+                        &mut channels,
+                        result.user_channel_id,
+                        Duration::from_secs(15),
+                        || received.lock().unwrap().completed > frame,
+                        "motion EndFrame",
+                    )
+                    .await?;
+                    let mut state = received.lock().unwrap();
+                    match frame {
+                        4 | 8 | 12 | 16 => {
+                            assert_eq!(state.screens.len(), 1);
+                            slots = Some(state.screens[0]);
+                        }
+                        9 | 10 | 18 => {
+                            let (visible, previous) = slots.unwrap();
+                            assert_eq!(state.screens.len(), 2);
+                            let (from, to) = state.screens[0];
+                            assert_eq!(from, visible);
+                            assert_ne!(to, previous);
+                            assert_eq!(state.screens[1], (previous, visible));
+                            slots = Some((visible, to));
+                        }
+                        13 => {
+                            let (visible, previous) = slots.unwrap();
+                            assert_eq!(state.screens.len(), 1 + usize::from(h / (2 * TILE)));
+                            assert_eq!(state.screens[0].0, visible);
+                            assert_ne!(state.screens[0].1, previous);
+                            assert!(state.screens[1..]
+                                .iter()
+                                .all(|&pair| pair == (previous, visible)));
+                            slots = Some((visible, state.screens[0].1));
+                        }
+                        14 => {
+                            // Returning from a split view must preserve B.
+                            let (visible, a) = slots.unwrap();
+                            assert_eq!(state.screens, [(a, visible)]);
+                        }
+                        15 | 17 => {
+                            let (visible, a) = slots.unwrap();
+                            assert_eq!(state.screens.len(), 2);
+                            assert_eq!(state.screens[0], (visible, a));
+                            assert_ne!(state.screens[1].0, a);
+                            assert_ne!(state.screens[1].0, visible);
+                            assert_eq!(state.screens[1].1, visible);
+                        }
+                        _ => assert!(state.screens.is_empty()),
+                    }
+                    state.screens.clear();
+                    match frame {
+                        9 | 13 => assert_eq!(state.origins, [(0, 0)]),
+                        10 | 14 | 15 | 17 | 18 => assert!(state.origins.is_empty()),
+                        5 => {
+                            assert!(
+                                !state.moves.is_empty() && state.moves.iter().all(|&dy| dy == 64)
+                            );
+                            assert!(state.origins.is_empty());
+                            assert_eq!(state.payloads.len(), 5);
+                        }
+                        6 => {
+                            assert!(
+                                !state.moves.is_empty() && state.moves.iter().all(|&dy| dy == -13)
+                            );
+                            assert_eq!(state.origins.len(), usize::from(w / TILE));
+                            assert_eq!(state.payloads.len(), 6);
+                        }
+                        _ => {
+                            assert!(state.moves.is_empty());
+                            assert_eq!(
+                                state.origins.len(),
+                                usize::from(w / TILE) * usize::from(h / TILE)
+                            );
+                            assert!(state.payloads.last().copied().unwrap() > 48 * 1024);
+                        }
+                    }
+                    state.moves.clear();
+                    state.origins.clear();
+                }
+                // Two single-pixel repairs in one message between full updates.
+                // ResetGraphics must preserve the sequence. A cheap flat
+                // correction still uses Progressive after both switches.
+                for frame in 20..25 {
+                    if frame == 22 {
+                        size.set(WIDTH, HEIGHT);
+                        gfx.reset_for_live_resize();
+                        stride = usize::from(WIDTH) * 4;
+                        pixels = BGRA[0].repeat(usize::from(WIDTH) * usize::from(HEIGHT));
+                    } else if frame == 21 {
+                        pixels[0] ^= 255;
+                        pixels[128 * stride + 130 * 4] ^= 255;
+                    } else if frame == 24 {
+                        for row in pixels.chunks_exact_mut(stride).take(64) {
+                            row[..256].fill(255);
+                        }
+                    } else {
+                        let (w, h) = size.get();
+                        stride = usize::from(w) * 4;
+                        pixels = BGRA[0].repeat(usize::from(w) * usize::from(h));
+                        for (y, row) in pixels.chunks_exact_mut(stride).enumerate() {
+                            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                                if (x + y * 3) % 17 < 6 {
+                                    px.copy_from_slice(&BGRA[1]);
+                                }
+                            }
+                        }
+                    }
+                    assert!(gfx.submit_bgra(&pixels, stride, false, false)?);
+                    pump_until(
+                        &mut framed,
+                        &mut channels,
+                        result.user_channel_id,
+                        Duration::from_secs(15),
+                        || received.lock().unwrap().completed > frame,
+                        "mixed codec EndFrame",
+                    )
+                    .await?;
+                    let mut state = received.lock().unwrap();
+                    if matches!(frame, 20 | 21 | 23) {
+                        assert!(state.origins.is_empty());
+                        let (w, h) = size.get();
+                        let expected = if frame == 21 {
+                            vec![(0, 0, 1, 1), (130, 128, 131, 129)]
+                        } else {
+                            vec![(0, 0, w, h)]
+                        };
+                        assert_eq!(state.lossless.len(), expected.len());
+                        for ((r, data), bounds) in state.lossless.iter().zip(expected) {
+                            assert_eq!((r.left, r.top, r.right, r.bottom), bounds);
+                            let row_len = usize::from(r.right - r.left) * 4;
+                            assert_eq!(data.len(), row_len * usize::from(r.bottom - r.top));
+                            for (y, line) in data.chunks_exact(row_len).enumerate() {
+                                let start =
+                                    (usize::from(r.top) + y) * stride + usize::from(r.left) * 4;
+                                for (px, rgba) in pixels[start..start + row_len]
+                                    .chunks_exact(4)
+                                    .zip(line.chunks_exact(4))
+                                {
+                                    assert_eq!([px[2], px[1], px[0], 255], rgba);
+                                }
+                            }
+                        }
+                    } else {
+                        assert!(state.lossless.is_empty());
+                        assert!(!state.origins.is_empty());
+                        if frame == 24 {
+                            assert_eq!(state.origins, [(0, 0)]);
+                        }
+                    }
+                    state.lossless.clear();
+                    state.origins.clear();
+                }
+            }
+            let state = received.lock().unwrap();
+            println!(
+                "Progressive payloads for 1024x768, a 64x64 repaint, restore and rotation: {:?}",
+                state.payloads
+            );
+            assert!(state.payloads[1] < state.payloads[0]);
+            assert!(!server_task.is_finished());
+            ironrdp_server::ConnectionHandler::on_disconnected(
+                &mut gfx.clone(),
+                "127.0.0.1:3390".parse()?,
+                Duration::ZERO,
+                None,
+            );
+            assert!(!gfx.pipeline_ready());
+            server_task.abort();
+            anyhow::Ok(())
+        })
+        .await
 }

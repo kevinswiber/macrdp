@@ -1,0 +1,920 @@
+//! Find one vertical displacement, then verify every pixel of each moved tile
+//! against the source material used for the last queued image.
+use super::{RfxRectangle, MAX_REGION_CLIPPING_WORK, TILE, TILE_DIM};
+use ironrdp_egfx::pdu::{Point, SurfaceToSurfacePdu};
+use ironrdp_pdu::geometry::ExclusiveRectangle;
+use std::collections::HashMap;
+
+const MAX_SHIFT: usize = 256;
+const MAX_COPIES: usize = 64;
+
+// At most 8 MB for the extra reference needed to bound resampling error.
+const MAX_REFERENCE_BYTES: usize = 8_000_000;
+
+#[derive(Hash, PartialEq, Eq)]
+enum Row<'a> {
+    Exact(&'a [u8]),
+    Pattern(u64),
+}
+
+// ScreenCaptureKit can round glyph edges differently after a move on a
+// scaled display. Vote on the pattern of light/dark pixels for high-contrast
+// rows. This only nominates a shift, never authorizes a copy by itself.
+fn row_key(line: &[u8]) -> Row<'_> {
+    let mut mask = 0u64;
+    for p in line.as_chunks::<4>().0 {
+        let luma = u16::from(p[0]) + 2 * u16::from(p[1]) + u16::from(p[2]);
+        mask = (mask << 1) | u64::from(luma >= 512);
+    }
+    if mask == 0 || mask.count_ones() as usize == line.len() / 4 {
+        Row::Exact(line)
+    } else {
+        Row::Pattern(mask)
+    }
+}
+
+pub(super) fn displacement(
+    stride: usize,
+    old: &[u8],
+    new: &[u8],
+    dirty: &[RfxRectangle],
+) -> Option<(i32, bool)> {
+    // Only sample columns with enough vertical damage. Repeated lines (blank
+    // rows, borders etc.) cannot distinguish offsets and get no vote.
+    let mut columns = vec![0usize; (stride / 4).div_ceil(TILE)];
+    for r in dirty {
+        for x in (r.x..r.x + r.width).step_by(TILE) {
+            columns[usize::from(x) / TILE] += usize::from(r.height);
+        }
+    }
+    if columns.iter().all(|&height| height < 2 * TILE) {
+        return None;
+    }
+    let mut votes = [0usize; 2 * MAX_SHIFT + 1];
+    let mut rows = HashMap::new();
+    for (i, height) in columns.into_iter().enumerate() {
+        if height < 2 * TILE {
+            continue;
+        }
+        rows.clear();
+        let x = i * TILE * 4;
+        let end = (x + TILE * 4).min(stride);
+        for (y, line) in old.chunks_exact(stride).enumerate() {
+            let key = &line[x..end];
+            let mut index = |key| {
+                rows.entry(key)
+                    .and_modify(|pos| *pos = usize::MAX)
+                    .or_insert(y);
+            };
+            index(Row::Exact(key));
+            if old.len() <= MAX_REFERENCE_BYTES {
+                if let pattern @ Row::Pattern(_) = row_key(key) {
+                    index(pattern);
+                }
+            }
+        }
+        for (y, line) in new.chunks_exact(stride).enumerate().step_by(4) {
+            let key = &line[x..end];
+            let Some(&from) = rows.get(&Row::Exact(key)).or_else(|| {
+                if old.len() <= MAX_REFERENCE_BYTES {
+                    rows.get(&row_key(key))
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            if from != y && from.abs_diff(y) <= MAX_SHIFT {
+                votes[from + MAX_SHIFT - y] += 1;
+            }
+        }
+    }
+    let score = *votes.iter().max()?;
+    if score >= 4 {
+        let mut contenders = votes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| 2 * **n >= score)
+            .map(|(i, _)| i as i32 - MAX_SHIFT as i32);
+        let first = contenders.next()?;
+        let Some(second) = contenders.next() else {
+            return Some((first, false));
+        };
+        // Repeated text and scaled edges can yield competing row shifts.
+        // Only resolve strong, bounded contests by actual tile coverage.
+        if score >= 16 && old.len() <= MAX_REFERENCE_BYTES {
+            let third = contenders.next();
+            if contenders.next().is_none() {
+                let mut ranked = [(0u64, 0i32); 3];
+                for (slot, dy) in ranked
+                    .iter_mut()
+                    .zip([Some(first), Some(second), third].into_iter().flatten())
+                {
+                    *slot = (covered_pixels(stride, old, new, dirty, dy), dy);
+                }
+                ranked.sort_unstable();
+                let (area, dy) = ranked[2];
+                if area * 2 > super::area(dirty) && area * 2 > ranked[1].0 * 3 {
+                    tracing::trace!(
+                        score,
+                        dy,
+                        area,
+                        "Progressive scroll resolved by tile coverage"
+                    );
+                    return Some((dy, true));
+                }
+            }
+        }
+    }
+    tracing::trace!(score, "Progressive scroll has no clear shift");
+    None
+}
+
+fn covered_pixels(stride: usize, old: &[u8], new: &[u8], dirty: &[RfxRectangle], dy: i32) -> u64 {
+    let mut area = 0;
+    for r in dirty {
+        for y in (r.y..r.y + r.height).step_by(TILE) {
+            let h = (r.y + r.height - y).min(TILE_DIM);
+            let sy = i32::from(y) + dy;
+            if sy < 0 || sy + i32::from(h) > (old.len() / stride) as i32 {
+                continue;
+            }
+            for x in (r.x..r.x + r.width).step_by(TILE) {
+                let w = (r.x + r.width - x).min(TILE_DIM);
+                let column = usize::from(x) * 4;
+                if matches_tile(
+                    old,
+                    new,
+                    stride,
+                    sy as usize * stride + column,
+                    usize::from(y) * stride + column,
+                    usize::from(w),
+                    usize::from(h),
+                ) {
+                    area += u64::from(w) * u64::from(h);
+                }
+            }
+        }
+    }
+    area
+}
+
+// A single large change (e.g. a caret), a flat colour change or widespread
+// noise must still cause a fresh bitmap. Allow at most half a level of mean
+// absolute RGB error, with differences above one limited to existing edges.
+fn matches_tile(
+    old: &[u8],
+    new: &[u8],
+    stride: usize,
+    src: usize,
+    dst: usize,
+    w: usize,
+    h: usize,
+) -> bool {
+    let mut error = 0usize;
+    let mut changed = 0;
+    let mut at_edge = false;
+    let budget = w * h * 3 / 2;
+    for row in 0..h {
+        let a = src + row * stride;
+        let b = dst + row * stride;
+        if old[a..a + w * 4] == new[b..b + w * 4] {
+            continue;
+        }
+        if old.len() > MAX_REFERENCE_BYTES {
+            return false;
+        }
+        for x in (0..w * 4).step_by(4) {
+            let i = a + x;
+            let j = b + x;
+            let p = &old[i..i + 4];
+            let q = &new[j..j + 4];
+            if p == q {
+                continue;
+            }
+            let diff = [
+                p[0].abs_diff(q[0]),
+                p[1].abs_diff(q[1]),
+                p[2].abs_diff(q[2]),
+            ];
+            let peak = diff[0].max(diff[1]).max(diff[2]);
+            error += diff.into_iter().map(usize::from).sum::<usize>();
+            if p[3] != q[3] || peak > 12 || error > budget {
+                return false;
+            }
+            if peak > 1 || !at_edge {
+                let contrast = 5 * (peak - 1).max(1);
+                let edge = |k: usize| (0..3).any(|c| p[c].abs_diff(old[k + c]) >= contrast);
+                let nearby = i % stride >= 4 && edge(i - 4)
+                    || i % stride + 4 < stride && edge(i + 4)
+                    || i >= stride && edge(i - stride)
+                    || i + stride < old.len() && edge(i + stride);
+                if peak > 1 && !nearby {
+                    return false;
+                }
+                at_edge |= nearby;
+            }
+            changed += 1;
+        }
+    }
+    // A few isolated edits are cheaper and safer to paint explicitly.
+    changed == 0 || (at_edge && changed >= 16)
+}
+
+fn append(runs: &mut Vec<RfxRectangle>, x: u16, y: u16, width: u16, height: u16) {
+    if let Some(last) = runs.last_mut() {
+        if last.y == y && last.x + last.width == x {
+            last.width += width;
+            return;
+        }
+    }
+    runs.push(RfxRectangle {
+        x,
+        y,
+        width,
+        height,
+    });
+}
+
+// A residual run spans exactly one tile row. Its top or bottom can be
+// identical to the current view, or recoverable from the scroll source.
+// Keep a single contiguous paint interval, so no tile is encoded twice.
+fn trim_run(
+    r: &mut RfxRectangle,
+    dy: i32,
+    stride: usize,
+    old: &[u8],
+    new: &[u8],
+    moves: &mut Vec<RfxRectangle>,
+) {
+    let end = r.y + r.height;
+    let height = (old.len() / stride) as i32;
+    let x = usize::from(r.x) * 4;
+    let len = usize::from(r.width) * 4;
+    // First leave stationary edges alone. A fixed header or footer can
+    // share the same tile row as text that moved with the rest of the page.
+    let changed = |start: u16, limit: u16, delta: i32| {
+        let different = |&y: &u16| {
+            let sy = i32::from(y) + delta;
+            if !(0..height).contains(&sy) {
+                return true;
+            }
+            let a = sy as usize * stride + x;
+            let b = usize::from(y) * stride + x;
+            old[a..a + len] != new[b..b + len]
+        };
+        let first = (start..limit).find(different)?;
+        let last = (first..limit).rfind(different).unwrap_or(first);
+        Some((first, last + 1))
+    };
+    let Some((top, bottom)) = changed(r.y, end, 0) else {
+        r.height = 0;
+        return;
+    };
+    r.y = top;
+    r.height = bottom - top;
+    if moves.len() == MAX_COPIES {
+        return;
+    }
+    let remaining = changed(top, bottom, dy);
+    if remaining.is_some_and(|(first, last)| last - first + 8 > r.height) {
+        return;
+    }
+    let y = i32::from(top).max(-dy);
+    let limit = i32::from(bottom).min(height - dy);
+    if y < limit {
+        moves.push(RfxRectangle {
+            y: y as u16,
+            height: (limit - y) as u16,
+            x: r.x,
+            width: r.width,
+        });
+        let (first, last) = remaining.unwrap_or((top, top));
+        r.y = first;
+        r.height = last - first;
+    }
+}
+
+pub(super) fn split(
+    source: u16,
+    surface: u16,
+    width: u16,
+    dy: i32,
+    old: &[u8],
+    new: &[u8],
+    dirty: &mut Vec<RfxRectangle>,
+) -> Vec<SurfaceToSurfacePdu> {
+    let stride = usize::from(width) * 4;
+    let height = (old.len() / stride) as u16;
+    let scroll = source == surface;
+    debug_assert_eq!(scroll, dy != 0);
+    let mut moves = Vec::new();
+    let mut residual = Vec::new();
+    let mut moved = 0;
+    let mut remaining = 0u64;
+    for r in dirty.iter() {
+        for y in (r.y..r.y + r.height).step_by(TILE) {
+            let h = (r.y + r.height - y).min(TILE_DIM);
+            let sy = i32::from(y) + dy;
+            for x in (r.x..r.x + r.width).step_by(TILE) {
+                let w = (r.x + r.width - x).min(TILE_DIM);
+                let dst = usize::from(y) * stride + usize::from(x) * 4;
+                // The same bound applies to scaled edges on a saved view.
+                let matches = sy >= 0
+                    && sy + i32::from(h) <= i32::from(height)
+                    && matches_tile(
+                        old,
+                        new,
+                        stride,
+                        sy as usize * stride + usize::from(x) * 4,
+                        dst,
+                        usize::from(w),
+                        usize::from(h),
+                    );
+                if matches {
+                    append(&mut moves, x, y, w, h);
+                    moved += 1;
+                    if moves.len() > MAX_COPIES {
+                        return Vec::new();
+                    }
+                } else {
+                    append(&mut residual, x, y, w, h);
+                    remaining += 1;
+                }
+            }
+        }
+    }
+    let runs = residual.len() as u64;
+    tracing::trace!(
+        dy,
+        moved,
+        remaining,
+        runs,
+        copies = moves.len(),
+        scroll,
+        "Progressive copy candidate"
+    );
+    if moved < 4
+        || (!scroll && 3 * moved < remaining)
+        || runs * (runs + 1) / 2 + runs * remaining > MAX_REGION_CLIPPING_WORK
+    {
+        return Vec::new();
+    }
+    if scroll && old.len() <= MAX_REFERENCE_BYTES {
+        for r in &mut residual {
+            trim_run(r, dy, stride, old, new, &mut moves);
+        }
+        residual.retain(|r| r.height != 0);
+        // Extra runs can start inside a tile row. Within that row their
+        // columns are disjoint from every other copy.
+        moves.sort_by_key(|r| r.y);
+    }
+    // Execute like memmove. For a downward move the lowermost destination
+    // must be populated first, before another copy overwrites its source.
+    if dy < 0 {
+        moves.reverse();
+    }
+    *dirty = residual;
+    moves
+        .into_iter()
+        .map(|r| {
+            let top = (i32::from(r.y) + dy) as u16;
+            SurfaceToSurfacePdu {
+                source_surface_id: source,
+                destination_surface_id: surface,
+                source_rectangle: ExclusiveRectangle {
+                    left: r.x,
+                    top,
+                    right: r.x + r.width,
+                    bottom: top + r.height,
+                },
+                destination_points: vec![Point { x: r.x, y: r.y }],
+            }
+        })
+        .collect()
+}
+
+// Limit the extra comparisons even when the encoded result would be tiny.
+// The wire encoder enforces a second, tighter limit on the pixels sent.
+pub(super) fn repairs(
+    stride: usize,
+    before: &[u8],
+    after: &[u8],
+    runs: &[RfxRectangle],
+) -> Vec<RfxRectangle> {
+    if before.len() > MAX_REFERENCE_BYTES || runs.len() > 24 || super::area(runs) > 512 * 1024 {
+        return Vec::new();
+    }
+    let trimmed: Vec<_> = runs
+        .iter()
+        .filter_map(|r| super::bounds(stride, before, after, r))
+        .collect();
+    split_sparse(stride, before, after, &trimmed).unwrap_or(trimmed)
+}
+
+// A narrow focus border can extend a text repair across an otherwise
+// unchanged pane. Separate groups of changed columns, then trim each
+// group vertically. The reference here already includes all ordered copies.
+fn split_sparse(
+    stride: usize,
+    before: &[u8],
+    after: &[u8],
+    trimmed: &[RfxRectangle],
+) -> Option<Vec<RfxRectangle>> {
+    let area = super::area(trimmed);
+    if !(4096..=128 * 1024).contains(&area) || trimmed.len() >= 24 {
+        return None;
+    }
+    let mut pieces = Vec::with_capacity(trimmed.len());
+    for r in trimmed {
+        if r.width < 48 || r.height < 8 || u32::from(r.width) * u32::from(r.height) < 4096 {
+            pieces.push(r.clone());
+            continue;
+        }
+        let mut columns = vec![false; usize::from(r.width)];
+        for y in r.y..r.y + r.height {
+            let start = usize::from(y) * stride + usize::from(r.x) * 4;
+            let row = start..start + columns.len() * 4;
+            let old = before[row.clone()].as_chunks::<4>().0;
+            let new = after[row].as_chunks::<4>().0;
+            for ((dirty, a), b) in columns.iter_mut().zip(old).zip(new) {
+                *dirty |= a != b;
+            }
+        }
+        // Both outer columns changed by construction. Keep gaps shorter
+        // than six pixels within a group to avoid a command per glyph.
+        let mut left = r.x;
+        let mut last = r.x;
+        for (i, dirty) in columns.iter().enumerate() {
+            if !dirty {
+                continue;
+            }
+            let x = r.x + i as u16;
+            if x - last > 6 {
+                let strip = RfxRectangle {
+                    x: left,
+                    width: last + 1 - left,
+                    ..*r
+                };
+                pieces.push(super::bounds(stride, before, after, &strip)?);
+                if pieces.len() >= 24 {
+                    return None;
+                }
+                left = x;
+            }
+            last = x;
+        }
+        if left == r.x {
+            pieces.push(r.clone());
+        } else {
+            let strip = RfxRectangle {
+                x: left,
+                width: last + 1 - left,
+                ..*r
+            };
+            pieces.push(super::bounds(stride, before, after, &strip)?);
+        }
+    }
+    // Require room to pay for the extra commands. The caller still
+    // checks the compressed size against the original Progressive bitmap.
+    (pieces.len() <= 24 && super::area(&pieces) * 3 <= area * 2).then_some(pieces)
+}
+
+// Keep the original pre-codec samples of the pixels copied on the client.
+// Comparing the next scroll only with the newest capture would allow a
+// sequence of tiny changes to accumulate without bound. Untouched tiles
+// also keep their origins across unrelated updates (e.g. a blinking caret).
+pub(super) fn reference(
+    stride: usize,
+    old: &[u8],
+    new: &[u8],
+    copy_source: &[u8],
+    copies: &[SurfaceToSurfacePdu],
+    residual: &[RfxRectangle],
+) -> (Option<Vec<u8>>, Vec<RfxRectangle>) {
+    if old.len() > MAX_REFERENCE_BYTES
+        || matches!(residual, [r] if usize::from(r.width) * usize::from(r.height) * 4 == new.len())
+    {
+        return (None, Vec::new());
+    }
+    let mut pixels = old.to_vec();
+    for c in copies {
+        let r = &c.source_rectangle;
+        let p = &c.destination_points[0];
+        let n = usize::from(r.right - r.left) * 4;
+        for row in 0..r.bottom - r.top {
+            let src = usize::from(r.top + row) * stride + usize::from(r.left) * 4;
+            let dst = usize::from(p.y + row) * stride + usize::from(p.x) * 4;
+            pixels[dst..dst + n].copy_from_slice(&copy_source[src..src + n]);
+        }
+    }
+    // A trimmed scroll copy may overlap a repair. Comparing to the old
+    // desktop here would miss a stationary pixel overwritten by that copy.
+    let bounds = repairs(stride, &pixels, new, residual);
+    for r in residual {
+        for row in r.y..r.y + r.height {
+            let start = usize::from(row) * stride + usize::from(r.x) * 4;
+            let range = start..start + usize::from(r.width) * 4;
+            pixels[range.clone()].copy_from_slice(&new[range]);
+        }
+    }
+    ((pixels != new).then_some(pixels), bounds)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::progressive::{encode_update, Motion};
+    use ironrdp_graphics::progressive::ProgressiveDecoder;
+
+    #[test]
+    fn stationary_edits_inside_a_scroll_use_the_post_copy_pixels() {
+        let stride = 80 * 4;
+        let old: Vec<u8> = (0..64u8).flat_map(|y| [y; 80 * 4]).collect();
+        let mut new = old.clone();
+        new[8 * stride..40 * stride].copy_from_slice(&old[16 * stride..48 * stride]);
+        let index = 25 * stride + 32 * 4;
+        new[index..index + 4].copy_from_slice(&old[index..index + 4]);
+        let mut copy = crate::progressive::screen_copy(0, 0, 80, 32);
+        copy.source_rectangle.top = 16;
+        copy.source_rectangle.bottom = 48;
+        copy.destination_points[0].y = 8;
+        let rect = super::RfxRectangle {
+            x: 13,
+            y: 17,
+            width: 43,
+            height: 20,
+        };
+        let (reference, repairs) = super::reference(stride, &old, &new, &old, &[copy], &[rect]);
+        assert!(reference.is_none());
+        assert_eq!(
+            repairs,
+            [super::RfxRectangle {
+                x: 32,
+                y: 25,
+                width: 1,
+                height: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn sparse_repairs_rebuild_the_post_copy_image_including_both_edges() {
+        const STRIDE: usize = 320 * 4;
+        let mut before = vec![0; STRIDE * 96];
+        for (i, byte) in before.iter_mut().enumerate() {
+            *byte = (i % 241) as u8;
+        }
+        let mut after = before.clone();
+        let run = super::RfxRectangle {
+            x: 7,
+            y: 9,
+            width: 300,
+            height: 72,
+        };
+        for (x, y, w, h) in [(7, 9, 2, 72), (36, 17, 55, 14), (291, 55, 16, 8)] {
+            for row in y..y + h {
+                for col in x..x + w {
+                    after[row * STRIDE + col * 4 + 1] ^= 255;
+                }
+            }
+        }
+        let rects = super::repairs(STRIDE, &before, &after, &[run]);
+        assert_eq!(rects.len(), 3);
+        assert_eq!(super::super::area(&rects), 2 * 72 + 55 * 14 + 16 * 8);
+        for r in rects {
+            for row in r.y..r.y + r.height {
+                let start = usize::from(row) * STRIDE + usize::from(r.x) * 4;
+                let span = start..start + usize::from(r.width) * 4;
+                before[span.clone()].copy_from_slice(&after[span]);
+            }
+        }
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn fragmented_or_dense_repairs_keep_the_original_rectangle() {
+        let before = vec![0; 256 * 64 * 4];
+        let run = super::RfxRectangle {
+            x: 0,
+            y: 0,
+            width: 256,
+            height: 64,
+        };
+        for step in [1, 8] {
+            let mut after = before.clone();
+            for x in (0..256).step_by(step).chain([255]) {
+                for y in 0..64 {
+                    after[(y * 256 + x) * 4] = 1;
+                }
+            }
+            assert_eq!(
+                super::repairs(256 * 4, &before, &after, std::slice::from_ref(&run)),
+                std::slice::from_ref(&run)
+            );
+        }
+    }
+
+    #[test]
+    fn lossless_repairs_ignore_neighbouring_runs_and_unmodified_margins() {
+        let old = vec![0u8; 80 * 48 * 4];
+        let mut new = old.clone();
+        for (x, y) in [(7, 4), (11, 10), (37, 9), (33, 22), (39, 6), (7, 29)] {
+            new[(y * 80 + x) * 4 + 2] = 1;
+        }
+        let run = |x, y, width, height| super::RfxRectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        let runs = [run(10, 5, 29, 20), run(40, 5, 40, 20)];
+        assert_eq!(
+            super::repairs(80 * 4, &old, &new, &runs),
+            [run(11, 9, 27, 14)]
+        );
+    }
+
+    #[test]
+    fn fixed_edges_sharing_a_tile_need_no_bitmap_in_either_direction() {
+        // Only rows 13..51 scroll. The header and footer stay in place.
+        let stride = 4 * 64;
+        let old: Vec<u8> = (0..64u8).flat_map(|y| [y; 4 * 64]).collect();
+        for dy in [-9i32, 9] {
+            let mut new = old.clone();
+            let start = (13 + dy) as usize * stride;
+            new[13 * stride..51 * stride].copy_from_slice(&old[start..start + 38 * stride]);
+            let rect = || super::RfxRectangle {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            };
+            let mut moves = Vec::new();
+            let mut r = rect();
+            super::trim_run(&mut r, dy, stride, &old, &new, &mut moves);
+            assert_eq!(r.height, 0);
+            assert_eq!(moves.len(), 1);
+            assert_eq!((moves[0].y, moves[0].height), (13, 38));
+
+            // A single edit in the middle of the copied rows needs repair.
+            new[34 * stride + 29] ^= 255;
+            let mut r = rect();
+            moves.clear();
+            super::trim_run(&mut r, dy, stride, &old, &new, &mut moves);
+            assert_eq!((r.y, r.height), (34, 1));
+            assert_eq!(moves.len(), 1);
+            assert_eq!((moves[0].y, moves[0].height), (13, 38));
+
+            // When the command budget is spent, paint all changed rows.
+            moves.resize_with(super::MAX_COPIES, rect);
+            let mut r = rect();
+            super::trim_run(&mut r, dy, stride, &old, &new, &mut moves);
+            assert_eq!((r.y, r.height), (13, 38));
+            assert_eq!(moves.len(), super::MAX_COPIES);
+        }
+    }
+
+    #[test]
+    fn resampled_scroll_keeps_the_original_source_across_moves_and_stationary_edits() {
+        const W: u16 = 320;
+        const H: u16 = 448;
+        // Each line has a unique light/dark pattern. Every eighth pixel
+        // changes slightly at an edge, breaking all exact row matches.
+        let image = |offset: u16, variation: u8| {
+            (offset..offset + H)
+                .flat_map(|y| {
+                    (0..W).flat_map(move |x| {
+                        let light = x % 8 == 1 || (x % 4 == 2 && y & (1 << ((x % 64) / 4)) != 0);
+                        let v = if light { 220 } else { 30 };
+                        [if x % 8 == 0 { v + variation } else { v }, v, v, 255]
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let a = image(0, 0);
+        let b = image(13, 5);
+        let c = image(26, 10);
+        let d = image(39, 15);
+        let step = |old: &[u8], new: &[u8], represented: Option<&[u8]>| {
+            encode_update(
+                W,
+                H,
+                new,
+                Some(old),
+                1,
+                Some(Motion {
+                    represented,
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+        };
+        let first = step(&a, &b, None);
+        assert!(!first.copies.is_empty());
+        let origin = first.represented.as_deref().unwrap();
+        assert_eq!(origin[0], 30);
+        assert_eq!(origin[origin.len() - 8 * 4], 35); // exposed strip
+        let still = step(&b, &b, Some(origin));
+        assert!(still.copies.is_empty() && still.bitmap.is_none());
+        let mut caret = b.clone();
+        caret[0] = 240;
+        let edited = step(&b, &caret, Some(origin));
+        assert!(edited.copies.is_empty() && edited.bitmap.is_some());
+        let reference = edited.represented.as_deref().unwrap();
+        assert_eq!(reference[0], 240);
+        assert_eq!(reference[64 * 4], 30);
+        let second = step(&caret, &c, Some(reference));
+        let origin = second.represented.as_deref().unwrap();
+        assert_eq!(origin[64 * 4], 30);
+        let third = step(&c, &d, Some(origin));
+        // The last step is just +5, but +15 relative to the copied sample.
+        assert!(third.bitmap.is_some());
+        assert_eq!(third.represented.as_deref().unwrap_or(&d)[64 * 4], 45);
+        let reset = encode_update(
+            W,
+            H,
+            &c,
+            None,
+            2,
+            Some(Motion {
+                represented: Some(origin),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert!(reset.represented.is_none() && reset.copies.is_empty() && reset.bitmap.is_some());
+    }
+
+    #[test]
+    fn reject_flat_changes_isolated_marks_alpha_and_large_or_dense_edge_errors() {
+        let old = [30u8, 30, 30, 255].repeat(64 * 64);
+        let matches = |a: &[u8], b: &[u8]| super::matches_tile(a, b, 256, 0, 0, 64, 64);
+        let mut new = old.clone();
+        for p in new.chunks_exact_mut(4).take(128) {
+            p[0] += 1;
+        }
+        assert!(!matches(&old, &new));
+        let mut stripes = old;
+        for p in stripes.chunks_exact_mut(8) {
+            p[4..7].fill(220);
+        }
+        for (count, index, delta) in [(1, 0, 1), (64, 3, 1), (64, 0, 13), (2048, 0, 4)] {
+            let mut new = stripes.clone();
+            for p in new.chunks_exact_mut(8).take(count) {
+                p[index] = p[index].abs_diff(delta);
+            }
+            assert!(!matches(&stripes, &new));
+        }
+    }
+
+    #[test]
+    fn copies_preserve_sidebars_and_dirty_overlays_in_both_directions() {
+        // Odd dimensions exercise clipping. Column zero stays fixed. Only
+        // the middle scrolls, with an unrelated change in one moving tile.
+        const W: u16 = 447;
+        const H: u16 = 517;
+        let stride = usize::from(W) * 4;
+        let old: Vec<u8> = (0..H)
+            .flat_map(|y| (0..W).flat_map(move |x| [x as u8, y as u8, (y >> 8) as u8, 255]))
+            .collect();
+        for dy in [-27i32, 13, 123] {
+            let mut next = old.clone();
+            for y in 0..usize::from(H) {
+                let sy = y as i32 + dy;
+                if (0..i32::from(H)).contains(&sy) {
+                    let span = |row: usize| row * stride + 64 * 4..row * stride + 384 * 4;
+                    next[span(y)].copy_from_slice(&old[span(sy as usize)]);
+                }
+            }
+            next[211 * stride + 199 * 4] = 42;
+            let update = encode_update(
+                W,
+                H,
+                &next,
+                Some(&old),
+                1,
+                Some(Motion {
+                    surface: 7,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            assert!(!update.copies.is_empty());
+            let mut replay = old.clone();
+            for c in update.copies {
+                assert_eq!((c.source_surface_id, c.destination_surface_id), (7, 7));
+                let r = c.source_rectangle;
+                let p = &c.destination_points[0];
+                assert!(r.left >= 64 && r.right <= 384);
+                assert_eq!(i32::from(r.top) - i32::from(p.y), dy);
+                let src = replay.clone();
+                for k in 0..r.bottom - r.top {
+                    let at = |y: u16| {
+                        usize::from(y) * stride + usize::from(r.left) * 4
+                            ..usize::from(y) * stride + usize::from(r.right) * 4
+                    };
+                    replay[at(p.y + k)].copy_from_slice(&src[at(r.top + k)]);
+                }
+            }
+            // Repaint source bytes in the decoded rectangles. Test coverage
+            // and copy order independently from the lossy color transform.
+            let mut decoder = ProgressiveDecoder::new();
+            let seed = super::super::encode(W, H, &old, None, 0).unwrap().unwrap();
+            decoder.decode_bitmap(1, 7, W, H, &seed).unwrap();
+            for tile in decoder
+                .decode_bitmap(1, 7, W, H, &update.bitmap.unwrap())
+                .unwrap()
+            {
+                for r in tile.update_rectangles {
+                    for y in r.top..r.bottom {
+                        let begin = usize::from(y) * stride;
+                        let row = begin + usize::from(r.left) * 4..begin + usize::from(r.right) * 4;
+                        replay[row.clone()].copy_from_slice(&next[row]);
+                    }
+                }
+            }
+            assert!(replay == next, "uncovered damage for shift {dy}");
+        }
+    }
+
+    #[test]
+    fn conflicting_row_votes_require_dominant_verified_coverage() {
+        // Three sparse columns have as many unique samples as one dense
+        // column going the other way. The larger pane should be copied.
+        let width = 256;
+        let height = 256;
+        let stride = width * 4;
+        let panes = |cut: usize, sparse: bool| {
+            let mut old = vec![0; stride * height];
+            for y in 0..height {
+                for x in 0..width {
+                    let i = y * stride + 4 * x;
+                    let v = if x < cut && sparse && y % 12 != 0 {
+                        0
+                    } else {
+                        y as u8
+                    };
+                    old[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+                }
+            }
+            let mut next = vec![0; old.len()];
+            for y in 12..height {
+                next[(y - 12) * stride..(y - 12) * stride + cut * 4]
+                    .copy_from_slice(&old[y * stride..y * stride + cut * 4]);
+                next[y * stride + cut * 4..(y + 1) * stride]
+                    .copy_from_slice(&old[(y - 12) * stride + cut * 4..(y - 11) * stride]);
+            }
+            let dirty = super::super::damage_rects(width as u16, height as u16, &next, Some(&old));
+            let choice = super::displacement(stride, &old, &next, &dirty);
+            if sparse {
+                // A different sidebar prevents restoring the entire view,
+                // but all the moving area is present in a saved surface.
+                let extend = |frame: &[u8], value: u8| {
+                    frame
+                        .chunks_exact(stride)
+                        .flat_map(|row| {
+                            row.iter()
+                                .copied()
+                                .chain(std::iter::repeat_n(value, stride))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let update = encode_update(
+                    512,
+                    256,
+                    &extend(&next, 15),
+                    Some(&extend(&old, 15)),
+                    2,
+                    Some(Motion {
+                        surface: 2,
+                        saved: Some((4, &extend(&next, 30))),
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+                assert!(update.bitmap.is_none());
+                assert!(
+                    !update.copies.is_empty()
+                        && update.copies.iter().all(|c| c.source_surface_id == 4)
+                );
+            }
+            choice
+        };
+        assert_eq!(panes(192, true), Some((12, true)));
+        assert_eq!(panes(128, false), None);
+    }
+
+    #[test]
+    fn stale_or_ambiguous_references_never_supply_a_copy() {
+        let old = [3, 4, 5, 255].repeat(256 * 256);
+        let new = [4, 5, 6, 255].repeat(256 * 256);
+        for previous in [None, Some(&old[..8]), Some(old.as_slice())] {
+            let u = encode_update(256, 256, &new, previous, 1, Some(Motion::default())).unwrap();
+            assert!(u.copies.is_empty());
+            assert_eq!(
+                u.bitmap,
+                super::super::encode(256, 256, &new, previous, 1).unwrap()
+            );
+        }
+    }
+}

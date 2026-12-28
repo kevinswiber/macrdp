@@ -321,6 +321,77 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
 --no-h264                 # legacy bitmaps only; by default the display is H.264 over
                           #   EGFX (AVC420). Config key: ENABLE_H264=0. (--enable-h264
                           #   is still accepted and does nothing.)
+                          #   ENABLE_PROGRESSIVE=1 allows RemoteFX Progressive
+                          #   on a reliable, single-display BGRA session with a
+                          #   supported client that explicitly disables AVC.
+                          #   PROGRESSIVE_MOTION=1 opts into scroll copies,
+                          #   adaptive redraw compression, and ACK pacing
+                          #   within that path. Both switches default off.
+                          #   The environment equivalents are MACRDP_ENABLE_PROGRESSIVE
+                          #   and MACRDP_PROGRESSIVE_MOTION. Omit the latter or set
+                          #   it to 0 to use the original Progressive output.
+                          #   With motion enabled, a vertical scroll of up to 256
+                          #   pixels can reuse matching tiles. For competing row
+                          #   offsets, compare up to three candidates and require
+                          #   a clear winner by verified pixel coverage. At a scroll
+                          #   boundary it leaves stationary edges in place, copies
+                          #   matching rows and paints the remaining strip.
+                          #   A repaint or resize starts with a
+                          #   complete image. On screens up to two
+                          #   million pixels, a pair of unmapped surfaces can save
+                          #   and recall two views on a large switch. A brief
+                          #   split view can leave both available for reuse.
+                          #   Returning to one pane can restore just the saved
+                          #   tiles that match under the edge limits below.
+                          #   Redraws of 48 tiles or more use up to four CPU
+                          #   threads in tile order. Redraw bursts keep the
+                          #   pre-transition view until a 250 ms gap or recall.
+                          #   After the first image, a redraw with no copies that
+                          #   costs at least 96 KiB may use ClearCodec with ZGFX
+                          #   for the bounds of the changed pixels. This requires
+                          #   at most two million pixels, neither dimension over
+                          #   4096, and at least 20% savings on the bitmap PDU.
+                          #   Highly detailed images can skip this comparison.
+                          #   From 5 KiB to below 96 KiB the encoder can send
+                          #   up to 24 lossless repairs (131,072 pixels total)
+                          #   in one ZGFX message. After ordered surface copies,
+                          #   bitmaps from 48 KiB to below 256 KiB can use a
+                          #   larger budget of 524,288 pixels. It compares up to
+                          #   524,288 pixels against the post-copy image to trim
+                          #   unchanged margins. For up to 131,072 remaining
+                          #   pixels, it can split along unchanged columns if
+                          #   the pieces save at least a third of the area and
+                          #   fit the same 24-command limit.
+                          #   It keeps the Progressive bitmap
+                          #   unless this saves at least 20%. Each sent repair
+                          #   consumes one ClearCodec sequence number.
+                          #   For a 1x desktop, omitting --virtual-display-hidpi
+                          #   also avoids resampling a 2x backing display.
+                          #   Client resolution negotiation remains available.
+                          #   On fresh updates and scrolls of at least 262,144
+                          #   dirty pixels, Progressive can use one fewer bit
+                          #   for low-contrast colour planes
+                          #   of a tile. Brightness detail, strong colour edges,
+                          #   saved-view repairs and full repaints keep the original
+                          #   quantization.
+                          #   Up to two million pixels, a scroll or partial
+                          #   restore may also reuse a tile with
+                          #   small edge variations from scaled capture. Before
+                          #   codec loss the maximum RGB difference is 12/255 per
+                          #   channel and the tile mean is at most 0.5/255. A copy
+                          #   is checked against its original source samples to
+                          #   bound error across moves. The two saved views and
+                          #   these samples cost up to three extra frames in host
+                          #   memory. A repaint clears all three. With working
+                          #   acknowledgements, keep the newest pending capture
+                          #   while waiting up to 900 ms after frames of 48 KiB or
+                          #   more. When two frames are outstanding and a reply
+                          #   takes at least 140 ms, wait for an ACK on scrolls
+                          #   of 16 to under 48 KiB. Allow 100 ms or the normal
+                          #   bitrate interval, whichever is longer.
+                          #   This ends after 300 ms or an ACK under 80 ms.
+                          #   Transport limits still apply.
+                          #   The debug log reports copy count and payload sizes.
 --h264-max-unacked-frames N # cap how many shipped frames may be awaiting the
                           #   client's FrameAcknowledge on the TCP path; past it,
                           #   captures drop (10 fps trickle) until the client
