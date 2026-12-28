@@ -116,6 +116,12 @@ Useful CLI flags (see `src/main.rs::Args` for the full set):
                           #   suppressed, on top of the built-in terminal list —
                           #   for editors with an embedded terminal that can't be
                           #   auto-detected (e.g. com.microsoft.VSCode). macOS-only.
+--pixel-scroll            # Use continuous pixel events for wheel input on both
+                          #   axes. Off by default. PIXEL_SCROLL=1. macOS only.
+--direct-touch            # Offer RDPEI gestures on a single Mac display. Swipe
+                          #   to scroll, tap to click, hold then move to drag.
+                          #   Off by default. DIRECT_TOUCH=1. Incompatible with
+                          #   --multi-monitor. See docs/features.md for gestures.
 --reverse-scroll          # Reverse the mouse-wheel direction (both axes) for the
                           #   remote session. For a Mac with natural scrolling on,
                           #   where a local tool (LinearMouse etc.) un-reverses the

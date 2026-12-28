@@ -958,6 +958,15 @@ struct Args {
     #[arg(long = "reverse-scroll")]
     reverse_scroll: bool,
 
+    /// Post continuous pixel scrolls for high-resolution wheel input (macOS).
+    #[arg(long)]
+    pixel_scroll: bool,
+
+    /// Offer RDPEI touch gestures on a single Mac display. Swipe to scroll,
+    /// tap to click, or hold before dragging. Off by default.
+    #[arg(long, conflicts_with = "multi_monitor")]
+    direct_touch: bool,
+
     /// Keyboard layout to interpret the client's keystrokes as, for non-US
     /// clients. By default the layout is **auto-detected** from the client's
     /// announced KLID (US/unknown keep the plain positional-keycode path, so
@@ -2987,6 +2996,12 @@ fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
     if on("MAP_CTRL_TO_CMD", false) {
         argv.push("--map-ctrl-to-cmd".into());
     }
+    if on("PIXEL_SCROLL", false) {
+        argv.push("--pixel-scroll".into());
+    }
+    if on("DIRECT_TOUCH", false) {
+        argv.push("--direct-touch".into());
+    }
     if on("REVERSE_SCROLL", false) {
         argv.push("--reverse-scroll".into());
     }
@@ -3368,6 +3383,7 @@ const CONFIG_KEYS: &[&str] = &[
     "CONN_GUARD",
     "CURSOR_SCALE",
     "DETACH_RESTART_ON_STUCK",
+    "DIRECT_TOUCH",
     "ENABLE_AAC",
     "ENABLE_CAMERA_REDIRECTION",
     "ENABLE_DRIVE_REDIRECTION",
@@ -3411,6 +3427,7 @@ const CONFIG_KEYS: &[&str] = &[
     "NETWORK_AUTODETECT",
     "NO_REMAP_APPS",
     "PASSWORD_FILE",
+    "PIXEL_SCROLL",
     "PRIMARY_MODE",
     "PROGRESSIVE_MOTION",
     "RELAY_FAILURE_WINDOW_SECS",
@@ -4703,7 +4720,16 @@ async fn async_main() -> Result<()> {
         args.keyboard_layout.clone(),
         Some(keyboard_layout_klid.clone()),
     )?
-    .with_active_monitors(active_monitors.clone());
+    .with_active_monitors(active_monitors.clone())
+    .with_pixel_scroll(args.pixel_scroll);
+    let rdpei_factory = input_handler.touch_factory(args.direct_touch);
+    if args.pixel_scroll || rdpei_factory.is_some() {
+        info!(
+            pixel_scroll = args.pixel_scroll,
+            direct_touch = rdpei_factory.is_some(),
+            "remote input options"
+        );
+    }
     let release_handle = input_handler.release_handle();
     let cliprdr: Box<dyn ironrdp_server::CliprdrServerFactory> = {
         #[cfg(target_os = "macos")]
@@ -4903,6 +4929,7 @@ async fn async_main() -> Result<()> {
         .with_hybrid(tls, spki_der)
         .with_input_handler(input_handler)
         .with_display_handler(display)
+        .with_rdpei_factory(rdpei_factory)
         .with_cliprdr_factory(Some(cliprdr))
         .with_sound_factory(Some(sound))
         .with_rdpdr_drive_factory(rdpdr_factory)
@@ -5413,6 +5440,21 @@ mod config_tests {
         assert!(args.keychain);
         // EXTRA_FLAGS is parsed as real CLI tokens.
         assert_eq!(args.fps, Some(30));
+    }
+
+    #[test]
+    fn touch_config_switches_are_independent() {
+        for (cfg, pixel, touch) in [
+            ("", false, false),
+            ("PIXEL_SCROLL=1", true, false),
+            ("DIRECT_TOUCH=1", false, true),
+            ("PIXEL_SCROLL=1\nDIRECT_TOUCH=1", true, true),
+        ] {
+            let p = write_temp("touch", cfg);
+            let args = args_from_config(&p).unwrap();
+            fs::remove_file(&p).ok();
+            assert_eq!((args.pixel_scroll, args.direct_touch), (pixel, touch));
+        }
     }
 
     #[test]
