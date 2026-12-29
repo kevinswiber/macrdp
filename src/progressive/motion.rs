@@ -888,6 +888,40 @@ fn split_columns(
     (pieces.len() <= super::MAX_REPAIRS).then_some(pieces)
 }
 
+// If all copy destinations already equal the capture and none touch a
+// residual, the last capture plus those copies and repairs is the new
+// capture. This shortcut requires a pristine previous capture. Any
+// retained approximation must still be tracked across future updates.
+pub(super) fn exact_copies(
+    stride: usize,
+    source: &[u8],
+    new: &[u8],
+    copies: &[SurfaceToSurfacePdu],
+    residual: &[RfxRectangle],
+) -> bool {
+    if new.len() > MAX_REFERENCE_BYTES {
+        return false;
+    }
+    copies.iter().all(|c| {
+        let r = &c.source_rectangle;
+        let p = &c.destination_points[0];
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if residual
+            .iter()
+            .any(|q| q.x < p.x + w && p.x < q.x + q.width && q.y < p.y + h && p.y < q.y + q.height)
+        {
+            return false;
+        }
+        let n = usize::from(w) * 4;
+        (0..h).all(|row| {
+            let a = usize::from(r.top + row) * stride + usize::from(r.left) * 4;
+            let b = usize::from(p.y + row) * stride + usize::from(p.x) * 4;
+            source[a..a + n] == new[b..b + n]
+        })
+    })
+}
+
 pub(crate) fn after_copies(
     stride: usize,
     old: &[u8],
@@ -1065,6 +1099,34 @@ mod tests {
         new[0] += 1;
         new[512 * 4..512 * 4 * 20].fill(60);
         assert!(crate::progressive::overlay_strips((512, 320), &old, &new, true).is_none());
+    }
+
+    #[test]
+    fn exact_scroll_and_exposed_edit_match_a_reconstructed_frame() {
+        const W: u16 = 256;
+        const STRIDE: usize = W as usize * 4;
+        let old: Vec<u8> = (0..256u16)
+            .flat_map(|y| (0..W).flat_map(move |x| [x as u8, y as u8, 20, 255]))
+            .collect();
+        let mut new = old.clone();
+        new[..192 * STRIDE].copy_from_slice(&old[64 * STRIDE..]);
+        new[208 * STRIDE + 5 * 4] ^= 0xff;
+        let mut dirty = super::super::damage_rects(W, W, &new, Some(&old), 2).unwrap();
+        let copies = super::split(0, 0, W, super::Shift::Scroll(64), &old, &new, &mut dirty);
+        assert!(!copies.is_empty());
+        assert!(super::exact_copies(STRIDE, &old, &new, &copies, &dirty));
+        let (represented, repairs) = super::reference(STRIDE, &old, &new, &old, &copies, &dirty);
+        assert!(represented.is_none());
+        assert_eq!(
+            repairs,
+            [super::RfxRectangle {
+                x: 5,
+                y: 208,
+                width: 1,
+                height: 1
+            }]
+        );
+        assert_eq!(super::repairs(STRIDE, &old, &new, &dirty, true), repairs);
     }
 
     #[test]
@@ -1640,7 +1702,7 @@ mod tests {
             .collect();
         let mut next = old.clone();
         next.copy_within(94 * STRIDE..478 * STRIDE, 64 * STRIDE);
-        let dirty = super::super::damage_rects(256, 512, &next, Some(&old));
+        let dirty = super::super::damage_rects(256, 512, &next, Some(&old), 1).unwrap();
         assert!(super::displacement(STRIDE, &old, &next, &dirty).is_none());
         let update =
             encode_update(256, 512, &next, Some(&old), 1, Some(Motion::default())).unwrap();
@@ -1740,7 +1802,9 @@ mod tests {
                 next[y * stride + cut * 4..(y + 1) * stride]
                     .copy_from_slice(&old[(y - 12) * stride + cut * 4..(y - 11) * stride]);
             }
-            let dirty = super::super::damage_rects(width as u16, height as u16, &next, Some(&old));
+            let dirty =
+                super::super::damage_rects(width as u16, height as u16, &next, Some(&old), 1)
+                    .unwrap();
             let choice = super::displacement(stride, &old, &next, &dirty);
             if sparse {
                 // A different sidebar prevents restoring the entire view,

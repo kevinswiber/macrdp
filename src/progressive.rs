@@ -196,28 +196,21 @@ pub(crate) fn bounds(
     })
 }
 
-/// Plan the entire region before encoding so a fragmented delta can be
-/// widened without throwing away compressed tiles or encoding them twice.
-fn damage_rects(
+fn scan_rows(
     width: u16,
     height: u16,
     bgra: &[u8],
-    previous: Option<&[u8]>,
+    reference: &[u8],
+    rows: &[u16],
 ) -> Vec<RfxRectangle> {
-    let full = RfxRectangle {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
-    let Some(reference) = previous else {
-        return vec![full];
-    };
     let stride = usize::from(width) * 4;
-    let mut dirty_tiles = 0u64;
     let mut rects: Vec<RfxRectangle> = Vec::new();
-    for y in (0..height).step_by(TILE) {
+    for &y in rows {
         let h = (height - y).min(TILE_DIM);
+        let band = usize::from(y) * stride..usize::from(y + h) * stride;
+        if bgra[band.clone()] == reference[band] {
+            continue;
+        }
         for x in (0..width).step_by(TILE) {
             let w = (width - x).min(TILE_DIM);
             let start = usize::from(y) * stride + usize::from(x) * 4;
@@ -229,7 +222,6 @@ fn damage_rects(
             if unchanged {
                 continue;
             }
-            dirty_tiles += 1;
 
             // MS-RDPEGFX 2.2.4.2.1.5 requires all rectangles to be covered
             // by tiles. Merge adjacent tiles on a row, never across holes.
@@ -247,8 +239,51 @@ fn damage_rects(
             });
         }
     }
+    rects
+}
+
+fn scan_workers(bytes: usize, cpus: usize) -> usize {
+    (bytes / (3 * 1024 * 1024))
+        .min(cpus.saturating_sub(4))
+        .clamp(1, 6)
+}
+
+/// Plan the entire region before encoding so a fragmented delta can be
+/// widened without throwing away compressed tiles or encoding them twice.
+fn damage_rects(
+    width: u16,
+    height: u16,
+    bgra: &[u8],
+    previous: Option<&[u8]>,
+    workers: usize,
+) -> Result<Vec<RfxRectangle>> {
+    let full = RfxRectangle {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    let Some(reference) = previous else {
+        return Ok(vec![full]);
+    };
+    // Each stripe owns complete tile rows. Concatenating in row order
+    // preserves the rectangle sequence and the decoder's clipping budget.
+    let rows: Vec<_> = (0..height).step_by(TILE).collect();
+    let scan = |part: &[u16]| scan_rows(width, height, bgra, reference, part);
+    let rects = if workers > 1 && rows.len() >= 4 {
+        parallel_chunks(&rows, workers, true, |part| Ok(scan(part)))?
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        scan(&rows)
+    };
+    let dirty_tiles: u64 = rects
+        .iter()
+        .map(|r| u64::from(r.width.div_ceil(TILE_DIM)))
+        .sum();
     if dirty_tiles == u64::from(width.div_ceil(TILE_DIM)) * u64::from(height.div_ceil(TILE_DIM)) {
-        return vec![full];
+        return Ok(vec![full]);
     }
 
     // The decoder scans existing runs on each insertion, then the union
@@ -256,7 +291,7 @@ fn damage_rects(
     let runs = rects.len() as u64;
     let work = runs * (runs + 1) / 2 + runs * dirty_tiles;
     if work <= MAX_REGION_CLIPPING_WORK {
-        return rects;
+        return Ok(rects);
     }
     // The bounding box keeps the tile-aligned origin and clipped edges.
     // The encoder will include every intervening tile from the current image.
@@ -267,12 +302,12 @@ fn damage_rects(
         right = right.max(rect.x + rect.width);
         bottom = bottom.max(rect.y + rect.height);
     }
-    vec![RfxRectangle {
+    Ok(vec![RfxRectangle {
         x: left,
         y: top,
         width: right - left,
         height: bottom - top,
-    }]
+    }])
 }
 
 /// Encode a tightly packed top-down BGRA frame. Start each surface with
@@ -347,11 +382,16 @@ pub(crate) fn encode_update(
     );
     let previous =
         previous.filter(|p| p.len() == bgra.len() && (motion.is_none() || frame_index != 0));
-    if previous == Some(bgra) {
+    let parallel = motion.is_some();
+    let workers = if parallel {
+        scan_workers(bgra.len(), *CPUS)
+    } else {
+        1
+    };
+    let mut rects = damage_rects(width, height, bgra, previous, workers)?;
+    if rects.is_empty() {
         return Ok(Update::default());
     }
-    let mut rects = damage_rects(width, height, bgra, previous);
-    let parallel = motion.is_some();
     let large_redraw = motion.is_some() && previous.is_some() && area(&rects) >= 256 * 1024;
     let mut represented = None;
     let mut repairs = Vec::new();
@@ -386,7 +426,8 @@ pub(crate) fn encode_update(
             let restore = available
                 .clone()
                 .filter_map(|(id, reference)| {
-                    let fixup = damage_rects(width, height, bgra, Some(reference));
+                    // A failed optional scan only rules out this restore.
+                    let fixup = damage_rects(width, height, bgra, Some(reference), workers).ok()?;
                     (area(&fixup) * 4 <= changed).then_some((id, reference, fixup))
                 })
                 .min_by_key(|(_, _, fixup)| area(fixup));
@@ -455,11 +496,15 @@ pub(crate) fn encode_update(
                     }
                 }
                 rects = best;
-                if source.is_some() || !copies.is_empty() {
+                let copied = !copies.is_empty();
+                let exact = source.is_none()
+                    && (!copied
+                        || motion::exact_copies(stride, copy_source, bgra, &copies, &rects));
+                if exact {
+                    repairs = motion::repairs(stride, old, bgra, &rects, copied);
+                } else {
                     (represented, repairs) =
                         motion::reference(stride, old, bgra, copy_source, &copies, &rects);
-                } else {
-                    repairs = motion::repairs(stride, old, bgra, &rects, false);
                 }
                 copies
             }
@@ -744,6 +789,84 @@ fn encode_tile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scanning_complete_tile_rows_preserves_clipping_and_order() {
+        assert_eq!(scan_workers(2388 * 1580 * 4, 14), 4);
+        assert_eq!(scan_workers(2388 * 1580 * 4, 4), 1);
+        assert_eq!(scan_workers(1192 * 788 * 4, 14), 1);
+        assert_eq!(scan_workers(4096 * 4096 * 4, 14), 6);
+        let (w, h) = (257u16, 449u16);
+        let before = vec![0u8; usize::from(w) * usize::from(h) * 4];
+        let mut after = before.clone();
+        let check = |pixels: &[u8], expected: &[RfxRectangle]| {
+            for workers in [1, 2, 3, 6] {
+                let rects = damage_rects(w, h, pixels, Some(&before), workers).unwrap();
+                assert_eq!(rects, expected);
+            }
+        };
+        check(&after, &[]);
+        let rect = |x, y, width, height| RfxRectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        for (x, y) in [
+            (0usize, 0usize),
+            (65, 0),
+            (256, 0),
+            (0, 192),
+            (70, 383),
+            (256, 448),
+        ] {
+            after[(y * usize::from(w) + x) * 4 + 3] = 1;
+        }
+        check(
+            &after,
+            &[
+                rect(0, 0, 128, 64),
+                rect(256, 0, 1, 64),
+                rect(0, 192, 64, 64),
+                rect(64, 320, 64, 64),
+                rect(256, 448, 1, 1),
+            ],
+        );
+        after.fill(1);
+        check(&after, &[rect(0, 0, w, h)]);
+    }
+
+    #[test]
+    fn skip_reconstruction_only_for_exact_copies_outside_repairs() {
+        let old: Vec<u8> = (0..64).collect();
+        let mut new = old.clone();
+        let mut copy = screen_copy(1, 1, 2, 2);
+        copy.destination_points[0].x = 2;
+        copy.destination_points[0].y = 2;
+        new[40..48].copy_from_slice(&old[..8]);
+        new[56..64].copy_from_slice(&old[16..24]);
+        let mut repair = RfxRectangle {
+            x: 0,
+            y: 2,
+            width: 2,
+            height: 2,
+        };
+        let exact = |pixels: &[u8], r: &RfxRectangle| {
+            motion::exact_copies(
+                16,
+                &old,
+                pixels,
+                std::slice::from_ref(&copy),
+                std::slice::from_ref(r),
+            )
+        };
+        assert!(exact(&new, &repair));
+        repair.width += 1;
+        assert!(!exact(&new, &repair));
+        repair.width -= 1;
+        new[63] ^= 1;
+        assert!(!exact(&new, &repair));
+    }
     use ironrdp_graphics::progressive::ProgressiveDecoder;
     use ironrdp_pdu::codecs::rfx::progressive::decode_progressive_stream;
     use ironrdp_pdu::geometry::ExclusiveRectangle;
@@ -1125,6 +1248,10 @@ mod tests {
                 width: w - TILE_DIM,
                 height: h - TILE_DIM,
             }]
+        );
+        assert_eq!(
+            damage_rects(w, h, &after, Some(&before), 6).unwrap(),
+            region.rects,
         );
         let tiles = ProgressiveDecoder::new()
             .decode_bitmap(1, 0, w, h, &data)
