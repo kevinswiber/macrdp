@@ -9,6 +9,7 @@
 )]
 
 mod aac;
+mod adaptive_mirror;
 mod audin;
 mod audio;
 mod audio_stale;
@@ -893,6 +894,12 @@ struct Args {
     /// --width/--height (those already stretch) or at a matching aspect ratio.
     #[arg(long)]
     stretch: bool,
+
+    /// Temporarily switch a sole built-in Retina panel to a close match
+    /// for a landscape client and center its backing pixels without scaling.
+    /// Falls back to ordinary Mirror if no mode fits. May rearrange windows.
+    #[arg(long, conflicts_with_all = ["virtual_display","width","height","hidpi","no_client_resolution","stretch","capture_nv12","relay_socket"])]
+    adaptive_mirror: bool,
 
     /// Cap the resolution a client can request on the auto-adopt path
     /// (defense-in-depth resource bound; e.g. 2560x1440). A request above the
@@ -3001,6 +3008,9 @@ fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
     if on("RESTORE_WINDOWS_ON_DISCONNECT", false) {
         argv.push("--restore-windows-on-disconnect".into());
     }
+    if on("ADAPTIVE_MIRROR", false) {
+        argv.push("--adaptive-mirror".into());
+    }
     if on("NO_GATHER_ON_CONNECT", false) {
         argv.push("--no-gather-on-connect".into());
     }
@@ -3386,6 +3396,7 @@ const BRIDGED_ON_OFF_KEYS: &[&str] = &[
 /// reads; add a new key here when the loader starts reading it.
 const CONFIG_KEYS: &[&str] = &[
     "ADAPTIVE_BITRATE",
+    "ADAPTIVE_MIRROR",
     "ALT_BACKTICK_SWITCH",
     "ALT_Q_QUIT",
     "ALT_SPACE_SPOTLIGHT",
@@ -4497,6 +4508,8 @@ async fn async_main() -> Result<()> {
     // is on, `CaptureDisplay::request_initial_size` overwrites it with the
     // client's requested resolution at connect time.
     let desktop_size = capture::SharedDesktopSize::new(width, height);
+    #[cfg(target_os = "macos")]
+    let desktop_size = desktop_size.with_adaptive_mirror(args.adaptive_mirror);
 
     // Adopt the client's requested resolution at connect (and re-mode to
     // match on a live resize). Two cases:
@@ -4701,7 +4714,10 @@ async fn async_main() -> Result<()> {
     // Fast connect (`MACRDP_FAST_CONNECT`, default on): see
     // `CaptureDisplay::deferred_setup`. The disconnect handle is set once the
     // server is built, below.
-    let deferred_setup = capture::fast_connect_enabled().then(capture::DeferredSetup::default);
+    // A deferred task can outlive its connection. Finish a panel transaction
+    // inline so a late setup cannot reconfigure it after the disconnect hook.
+    let deferred_setup = (capture::fast_connect_enabled() && !args.adaptive_mirror)
+        .then(capture::DeferredSetup::default);
     let display = CaptureDisplay {
         deferred_setup: deferred_setup.clone(),
         desktop_size: desktop_size.clone(),
@@ -4786,7 +4802,11 @@ async fn async_main() -> Result<()> {
     )?
     .with_active_monitors(active_monitors.clone())
     .with_pixel_scroll(args.pixel_scroll);
-    let rdpei_factory = input_handler.touch_factory(args.direct_touch);
+    let rdpei_factory = input_handler.touch_factory(
+        args.direct_touch,
+        #[cfg(target_os = "macos")]
+        gfx.as_ref(),
+    );
     if args.pixel_scroll || rdpei_factory.is_some() {
         info!(
             pixel_scroll = args.pixel_scroll,
@@ -4924,6 +4944,10 @@ async fn async_main() -> Result<()> {
         input::modifier_reset_handle(),
     )));
     hooks.push(Box::new(conn_hooks::InputReleaseHook(release_handle)));
+    #[cfg(target_os = "macos")]
+    if let Some(controller) = desktop_size.adaptive_mirror.clone() {
+        hooks.push(Box::new(controller));
+    }
     #[cfg(target_os = "macos")]
     if args.session_virtual_display {
         input::install_window_return(
@@ -5598,6 +5622,33 @@ mod config_tests {
             assert_eq!(args.session_virtual_display, enabled);
             assert!(!args.restore_windows_on_disconnect && !args.main_display_while_connected);
         }
+    }
+
+    #[test]
+    fn adaptive_mirror_is_explicit_and_excludes_virtual_or_fixed_capture() {
+        use clap::Parser;
+        let base = ["macrdp", "--adaptive-mirror"];
+        assert!(Args::try_parse_from(base).unwrap().adaptive_mirror);
+        assert!(!Args::try_parse_from(["macrdp"]).unwrap().adaptive_mirror);
+        for arg in [
+            "--stretch",
+            "--virtual-display",
+            "--width=1194",
+            "--height=790",
+            "--no-client-resolution",
+            "--hidpi",
+            "--capture-nv12",
+            "--relay-socket",
+        ] {
+            assert!(
+                Args::try_parse_from(base.into_iter().chain([arg])).is_err(),
+                "{arg}"
+            );
+        }
+        let p = write_temp("am", "ADAPTIVE_MIRROR=1\n");
+        let parsed = args_from_config(&p).unwrap();
+        fs::remove_file(&p).ok();
+        assert!(parsed.adaptive_mirror && !parsed.virtual_display);
     }
 
     #[test]

@@ -376,6 +376,8 @@ impl Default for PendingResize {
 #[derive(Clone)]
 pub struct SharedDesktopSize {
     packed: Arc<AtomicU32>,
+    #[cfg(target_os = "macos")]
+    pub adaptive_mirror: Option<crate::adaptive_mirror::Controller>,
     /// True when capture is letterboxing/pillarboxing (preserving the Mac's
     /// aspect ratio inside a differently-shaped client frame) rather than
     /// stretching to fill. `input.rs` reads this so mouse coords map into the
@@ -388,6 +390,8 @@ impl SharedDesktopSize {
         Self {
             packed: Arc::new(AtomicU32::new(pack_size(width, height))),
             letterbox: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "macos")]
+            adaptive_mirror: None,
         }
     }
 
@@ -398,6 +402,17 @@ impl SharedDesktopSize {
     pub fn set(&self, width: u16, height: u16) {
         self.packed
             .store(pack_size(width, height), Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn with_adaptive_mirror(mut self, enabled: bool) -> Self {
+        self.adaptive_mirror = enabled.then(crate::adaptive_mirror::Controller::default);
+        self
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn viewport(&self) -> Option<crate::adaptive_mirror::Viewport> {
+        self.adaptive_mirror.as_ref()?.viewport()
     }
 
     pub fn set_letterbox(&self, on: bool) {
@@ -2959,6 +2974,10 @@ pub(crate) mod macos {
             suppress_next_adopt: Arc<AtomicBool>,
             live_pointer_scale: Option<(Arc<std::sync::atomic::AtomicU32>, f64)>,
         ) -> Result<Self> {
+            let viewport = desktop_size
+                .adaptive_mirror
+                .as_ref()
+                .and_then(|controller| controller.prepare((width, height)));
             let display = match target_display_id {
                 Some(id) => find_sck_display(id).await?,
                 None => {
@@ -3019,14 +3038,24 @@ pub(crate) mod macos {
                 auto_size,
                 stretch,
             );
-            desktop_size.set_letterbox(letterbox);
-            let refine_color_share =
+            if let Some(view) = viewport {
+                anyhow::ensure!(
+                    view.size == (backing_w, backing_h)
+                        && view.size == (native_w.saturating_mul(2), native_h.saturating_mul(2)),
+                    "Adaptive Mirror: panel dimensions changed during setup"
+                );
+            }
+            desktop_size.set_letterbox(letterbox && viewport.is_none());
+            let refine_color_share = if viewport.is_some() {
+                crate::refine::color_share(1.0)
+            } else {
                 crate::refine::color_share(crate::refine::capture_pixel_scale(
                     (width, height),
                     (backing_w, backing_h),
                     letterbox,
-                ));
-            if scaled {
+                ))
+            };
+            if scaled && viewport.is_none() {
                 tracing::info!(
                     requested_w = width,
                     requested_h = height,
@@ -3093,6 +3122,21 @@ pub(crate) mod macos {
                 } else {
                     SCK_QUEUE_DEPTH
                 });
+            // SCK writes the panel at its native backing resolution directly
+            // into the RDP surface. Keep comparing output pixels for damage:
+            // source dirty rects don't include the destination offset.
+            let config = if let Some(view) = viewport {
+                config
+                    .with_preserves_aspect_ratio(false)
+                    .with_destination_rect(CGRect {
+                        x: f64::from(view.left),
+                        y: f64::from(view.top),
+                        width: f64::from(view.size.0),
+                        height: f64::from(view.size.1),
+                    })
+            } else {
+                config
+            };
             // The encoder's NV12 is BT.709 (the session is tagged 709), and the
             // BGRA path converts with that matrix too, so ask SCK for the same.
             if nv12 {
@@ -3853,6 +3897,10 @@ pub(crate) mod macos {
                         scaled = self.scaled,
                         "capture: first frame delivered"
                     );
+                    if let Some(viewport) = self.desktop_size.viewport() {
+                        tracing::info!(?viewport,pb_width,pb_height,content=?sample.content_rect(),scale=?sample.content_scale(),
+                            "Adaptive Mirror: first frame");
+                    }
                     if self.nv12 {
                         log_nv12_luma_range(&pixel_buffer);
                     }

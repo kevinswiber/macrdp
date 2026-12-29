@@ -15,6 +15,8 @@ src/auth_guard.rs Connection-level auth hardening (Tier 1.2): per-source-IP
                   (on_authenticated_from, fork divergence 38, which carries the
                   client's address), takeover attempts included; only an
                   accepted logon resets it.
+src/adaptive_mirror.rs  Opt-in built-in panel mode selection, pixel offsets and
+                  disconnect restoration. Core Graphics lives in adaptive_mirror/panel.c.
 src/capture.rs    ScreenCaptureKit → EGFX or legacy BitmapUpdate.
   capture/bitmap.rs  Compare output pixels before strip splitting for scaled
                   captures, missing samples and fragmented damage.
@@ -172,11 +174,22 @@ src/h264.rs       EGFX video pipeline (default on, off with --no-h264).
                   Declines EGFX if neither codec can be used.
   h264/progressive_output.rs  Pace one pending BGRA capture per surface.
                   Keep the last queued picture as the comparison baseline.
+                  On a Retina overview, save at most one pre-redraw view.
+                  Try a whole-screen recall with repairs for up to eight
+                  seconds from the gesture. Smaller frames can keep two
+                  views. Both paths budget 16 MB for saved client pixels.
   h264/progressive_output/body.rs  Batch copies and choose between Progressive
                   tiles and lossless ClearCodec repairs with motion enabled.
 src/progressive.rs  Encode changed 64×64 tiles as RemoteFX Progressive.
+                  With motion enabled, batches of at least 192 tiles can
+                  use up to eight workers. Serialize in original tile order.
   progressive/motion.rs  Detect vertical scrolls and compare sparse edits
                   against the image left by the ordered surface copies.
+                  Large searches divide columns among up to six workers.
+                  Combine votes before choosing a shift. During the first
+                  700 ms of a Retina overview, skip this search for damage
+                  covering at least a quarter of the screen. A later miss
+                  on the saved view still permits ordinary scroll copies.
 src/videotoolbox.rs  VideoToolbox H.264 encoder (AVCC NALs + SPS/PPS).
                   Feeds VT a full-range BT.709 NV12 (420f) buffer it builds
                   from the captured BGRA — VT would otherwise emit video-range

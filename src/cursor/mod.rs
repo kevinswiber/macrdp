@@ -188,15 +188,17 @@ mod macos {
                     h: b.size.height,
                 }
             };
+            let viewport = self.desktop_size.viewport();
             let Some((x, y)) = moves::decide_position(
                 &mut self.position,
                 (pt.x, pt.y),
                 display,
-                self.desktop_size.get(),
+                viewport.map_or_else(|| self.desktop_size.get(), |v| v.size),
                 self.desktop_size.letterbox(),
             ) else {
                 return;
             };
+            let (x, y) = viewport.map_or((x, y), |v| v.client(x, y));
             trace!(x, y, "Mac cursor moved by itself: pointer position sent");
             out.push(DisplayUpdate::PointerPosition(PointerPositionAttribute {
                 x,

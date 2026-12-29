@@ -130,8 +130,11 @@ Useful CLI flags (see `src/main.rs::Args` for the full set):
                           #   axes. Off by default. PIXEL_SCROLL=1. macOS only.
 --direct-touch            # Offer RDPEI gestures on a single Mac display. Swipe
                           #   to scroll, tap to click, hold then move to drag.
-                          #   With --virtual-display, a two-finger tap near
-                          #   the bottom moves the pointer to the Dock edge.
+                          #   Swipe up with three fingers and lift to open
+                          #   Mission Control on macOS.
+                          #   Tap with two fingers just inside the bottom of
+                          #   the Mac picture to reveal a bottom Dock. Works
+                          #   in both mirror modes and on virtual displays.
                           #   Near the top, a two-finger tap brings the
                           #   focused window onto a secondary virtual screen
                           #   or a primary with --no-gather-on-connect.
@@ -183,6 +186,12 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   display size, or the --width/--height vd size)
                           #   and live client-driven resize is disabled too —
                           #   it rides the same auto-adopt gate.
+--adaptive-mirror         # macOS, experimental. Mirror one built-in Retina panel.
+                          #   Temporarily choose a same-rate mode whose backing
+                          #   pixels fit at 1:1 with at most 5% margin per side.
+                          #   Landscape only. Otherwise ordinary Mirror.
+                          #   Can move windows. Restores on disconnect unless
+                          #   the layout changed. Config ADAPTIVE_MIRROR=1.
 --stretch                 # On the auto-size path, fill the client frame instead
                           #   of the default aspect-preserving letterbox/pillarbox.
                           #   No effect with --width/--height or matching aspect.

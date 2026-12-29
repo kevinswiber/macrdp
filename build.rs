@@ -15,6 +15,11 @@ fn main() {
         return;
     }
 
+    println!("cargo:rerun-if-changed=src/adaptive_mirror/panel.c");
+    cc::Build::new()
+        .file("src/adaptive_mirror/panel.c")
+        .compile("macrdp_panel");
+
     // Compile the USB-redirection Obj-C shim (Phase-1b UserHCI spike) and link
     // the public IOUSBHost framework. macOS-only; the module's non-macOS stub
     // never references the extern, so Linux CI builds without any of this.

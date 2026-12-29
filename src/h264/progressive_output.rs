@@ -39,6 +39,7 @@ struct Frame {
     replaced: u32,
     inspected: bool,
     follow_up: bool,
+    overview_started: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -56,10 +57,50 @@ struct Encoder {
     spare_id: Option<u16>,
     split_view: bool,
     last_redraw: Option<Instant>,
+    // Large frames have room for one saved view, pinned to a single swipe.
+    pinned: Option<Instant>,
     index: u32,
     next_at: Option<Instant>,
     ack_deadline: Option<Instant>,
     large: bool,
+}
+
+// Keep the desktop preceding an overview through the opening animation
+// and a short dwell. The hint only changes how we encode a frame. It
+// never proves that the client can reuse any pixels.
+const OVERVIEW_ANIMATION: Duration = Duration::from_millis(700);
+const OVERVIEW_RECALL: Duration = Duration::from_secs(8);
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Overview {
+    Inactive,
+    Save(Instant),
+    Opening,
+    Recall,
+}
+
+impl Encoder {
+    fn overview(&self, frame: &Frame, now: Instant) -> Overview {
+        use crate::progressive::{MAX_REFERENCE_BYTES, SMALL_FRAME_BYTES};
+        let Some(start) = frame.overview_started else {
+            return Overview::Inactive;
+        };
+        if frame.pixels.len() <= SMALL_FRAME_BYTES || frame.pixels.len() > MAX_REFERENCE_BYTES {
+            return Overview::Inactive;
+        }
+        let age = now.saturating_duration_since(start);
+        if age < OVERVIEW_ANIMATION {
+            if self.pinned == Some(start) {
+                Overview::Opening
+            } else {
+                Overview::Save(start)
+            }
+        } else if age < OVERVIEW_RECALL && self.pinned == Some(start) && self.saved.is_some() {
+            Overview::Recall
+        } else {
+            Overview::Inactive
+        }
+    }
 }
 
 // Permit one local edit after a heavy update. The screen comparison runs
@@ -85,18 +126,26 @@ fn local_edit((w, h): (u16, u16), before: &[u8], after: &[u8]) -> bool {
         .is_some_and(|r| r.width <= 64 && r.height <= 64)
 }
 
+// An early overview frame is expensive if it would still be in flight
+// when the window animation finishes. Bound the wait below the 500 ms
+// interval between accepted gestures.
+const OVERVIEW_WAIT: Duration = Duration::from_millis(480);
+
 /// A late or missing old ACK must not throttle every future frame. On
 /// reliable EGFX, decoding a later frame shows progress past earlier ones.
 #[derive(Default)]
 struct RecentFrames {
-    ids: [Option<(u32, Instant)>; 2],
+    ids: [Option<(u32, Instant, usize)>; 2],
     tracking: bool,
     slow_until: Option<Instant>,
+    slow_redraw_until: Option<Instant>,
+    overview_until: Option<Instant>,
+    overview_started: Option<Instant>,
 }
 
 impl RecentFrames {
-    fn sent(&mut self, id: u32) {
-        self.ids = [self.ids[1], Some((id, Instant::now()))];
+    fn sent(&mut self, id: u32, bytes: usize) {
+        self.ids = [self.ids[1], Some((id, Instant::now(), bytes))];
     }
 
     fn acknowledged(&mut self, id: u32, suspended: bool) {
@@ -108,13 +157,22 @@ impl RecentFrames {
         let full = self.full();
         if suspended {
             self.slow_until = None;
+            self.slow_redraw_until = None;
+            self.overview_started = None;
+            self.overview_until = None;
         }
         for slot in &mut self.ids {
-            if let Some((sent, at)) = *slot {
+            if let Some((sent, at, bytes)) = *slot {
                 // Only use an exact sample. A cumulative ACK clears stale
                 // slots but tells us little about their individual delays.
                 if !suspended && sent == id {
                     let age = now.saturating_duration_since(at);
+                    // A fast cursor or text update says little about how long
+                    // the next desktop-sized redraw will occupy the channel.
+                    if bytes >= 192 * 1024 {
+                        self.slow_redraw_until =
+                            (age > OVERVIEW_WAIT).then_some(now + Duration::from_secs(30));
+                    }
                     if full && age >= Duration::from_millis(140) {
                         self.slow_until = Some(now + Duration::from_millis(300));
                     } else if age < Duration::from_millis(80) {
@@ -122,10 +180,39 @@ impl RecentFrames {
                     }
                 }
             }
-            if suspended || slot.is_some_and(|(sent, _)| id.wrapping_sub(sent) < 1 << 31) {
+            if suspended || slot.is_some_and(|(sent, ..)| id.wrapping_sub(sent) < 1 << 31) {
                 *slot = None;
             }
         }
+    }
+
+    // Only a recognized touchscreen swipe can start this interval. Keep the
+    // last capture replaceable while the overview animates. A quiet desktop
+    // (including Reduce Motion) can be sent early. Never delay a repaint.
+    #[cfg(any(target_os = "macos", test))]
+    fn begin_overview(&mut self, now: Instant) {
+        self.overview_started = Some(now);
+        if self.slow_redraw_until.is_some_and(|until| now < until) {
+            self.overview_until = Some(now + OVERVIEW_WAIT);
+            debug!("Progressive coalescing Mission Control captures");
+        }
+    }
+
+    fn wait_for_overview(&mut self, pending: &Frame, now: Instant) -> bool {
+        let Some(until) = self.overview_until else {
+            return false;
+        };
+        // Once motion starts, a gap in capture callbacks doesn't establish
+        // that the transition has ended. Release a single update early.
+        let single = pending.replaced == 0
+            && pending
+                .latest
+                .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(100));
+        if now >= until || pending.repaint || single {
+            self.overview_until = None;
+            return false;
+        }
+        true
     }
 
     // A large frame takes hundreds of milliseconds on the iPad. When ACKs
@@ -221,6 +308,15 @@ impl Drop for Output {
 }
 
 impl Output {
+    #[cfg(target_os = "macos")]
+    pub(super) fn begin_overview(&self) {
+        if self.0.motion {
+            if let Ok(mut queue) = self.0.queue.try_lock() {
+                queue.recent.begin_overview(Instant::now());
+            }
+        }
+    }
+
     pub(super) fn new(
         dims: (u16, u16),
         motion: bool,
@@ -252,6 +348,11 @@ impl Output {
     pub(super) fn acknowledged(&self, id: u32, suspended: bool) {
         let mut queue = self.0.queue.lock().unwrap();
         queue.recent.acknowledged(id, suspended);
+        if suspended {
+            if let Some(pending) = &mut queue.pending {
+                pending.overview_started = None;
+            }
+        }
         if queue.waiting_for_ack {
             queue.waiting_for_ack = false;
             self.start_pending(&mut queue);
@@ -261,6 +362,8 @@ impl Output {
     pub(super) fn pause(&self) {
         let mut queue = self.0.queue.lock().unwrap();
         queue.generation = queue.generation.wrapping_add(1);
+        queue.recent.overview_until = None;
+        queue.recent.overview_started = None;
         queue.pending = None;
         // Capture retains the last image and submits a full repaint on resume.
         // Keep the existing surface, its frame sequence and any ACK debt.
@@ -285,7 +388,12 @@ impl Output {
             "invalid Progressive capture dimensions"
         );
         let mut queue = self.0.queue.lock().unwrap();
+        if repaint {
+            queue.recent.overview_started = None;
+        }
+        let overview = queue.recent.overview_started;
         let frame = queue.pending.get_or_insert_with(Frame::default);
+        frame.overview_started = overview;
         frame.repaint |= repaint;
         let now = Instant::now();
         frame.pending_since.get_or_insert(now);
@@ -367,10 +475,15 @@ impl Session {
                         && outstanding >= 2
                         && queue.recent.full()
                         && start.elapsed() < Duration::from_millis(500);
-                    if !wait_for_recent && !queue.recent.pacing(&encoder, Instant::now()) {
+                    let now = Instant::now();
+                    let Queue {
+                        recent, pending, ..
+                    } = &mut *queue;
+                    let settling = sent && recent.wait_for_overview(pending.as_ref().unwrap(), now);
+                    if !settling && !wait_for_recent && !recent.pacing(&encoder, now) {
                         break (queue.pending.take().unwrap(), queue.generation);
                     }
-                    if queue.can_probe(&encoder, outstanding, Instant::now()) {
+                    if !settling && queue.can_probe(&encoder, outstanding, now) {
                         let frame = queue.pending.take().unwrap();
                         let generation = queue.generation;
                         drop(queue);
@@ -408,6 +521,13 @@ impl Session {
         } else {
             encoder.previous.as_deref()
         };
+        let overview = encoder.overview(&frame, started);
+        // An idle encoder can keep its surface ID, but only the swipe
+        // which populated it can use the associated host reference.
+        if encoder.pinned.is_some() && !matches!(overview, Overview::Opening | Overview::Recall) {
+            encoder.pinned = None;
+            encoder.saved = None;
+        }
         let mut update = if self.motion {
             crate::progressive::encode_update(
                 w,
@@ -418,7 +538,11 @@ impl Session {
                 encoder.surface.map(|surface| crate::progressive::Motion {
                     surface,
                     represented: encoder.represented.as_deref(),
-                    saved: encoder.saved_id.zip(encoder.saved.as_deref()),
+                    opening: matches!(overview, Overview::Save(_) | Overview::Opening),
+                    saved: encoder
+                        .saved_id
+                        .zip(encoder.saved.as_deref())
+                        .filter(|_| overview != Overview::Opening),
                     older: encoder.spare_id.zip(encoder.older.as_deref()),
                 }),
             )?
@@ -521,6 +645,12 @@ impl Session {
                 }
             }
         }
+        // A single surface cannot save over its own copy source. Pin it
+        // once on the first redraw, even if closing takes more than 250 ms.
+        let pin = match overview {
+            Overview::Save(at) if redraw && previous.is_some() => Some(at),
+            _ => None,
+        };
         let save = prepared.is_some()
             && previous.is_some()
             && frame.pixels.len() <= crate::progressive::SMALL_FRAME_BYTES
@@ -578,10 +708,14 @@ impl Session {
             }
         };
         let mut saved = false;
-        if save {
+        if save || pin.is_some() {
             // A -> B -> C -> A must keep C available for the return.
             // Save into the slot that is NOT the upcoming copy source.
-            let spare = if from_older {
+            let spare = if pin.is_some() {
+                encoder
+                    .saved_id
+                    .or_else(|| server.create_surface_with_format(w, h, PixelFormat::XRgb))
+            } else if from_older {
                 encoder.saved_id
             } else {
                 encoder
@@ -590,7 +724,9 @@ impl Session {
             };
             if let (Some(spare), Some(body)) = (spare, prepared.as_mut()) {
                 body.save_first(surface, spare, w, h)?;
-                if !from_older {
+                if pin.is_some() {
+                    encoder.saved_id = Some(spare);
+                } else if !from_older {
                     encoder.spare_id = Some(spare);
                 }
                 saved = true;
@@ -618,7 +754,7 @@ impl Session {
         if encoder.index == 0 {
             queue.recent = RecentFrames::default();
         }
-        queue.recent.sent(id);
+        queue.recent.sent(id, bytes);
         let slow_scroll = copies > 0
             && !restored
             && queue
@@ -669,8 +805,11 @@ impl Session {
             encoder.older = None;
             encoder.split_view = false;
             encoder.last_redraw = None;
+            encoder.pinned = None;
         } else if saved {
-            if !from_older {
+            if pin.is_some() {
+                encoder.pinned = pin;
+            } else if !from_older {
                 std::mem::swap(&mut encoder.saved_id, &mut encoder.spare_id);
                 encoder.older = encoder.saved.take();
             }
@@ -678,6 +817,9 @@ impl Session {
                 .represented
                 .take()
                 .or_else(|| encoder.previous.take());
+        } else if restored && overview == Overview::Recall {
+            encoder.saved = None;
+            encoder.pinned = None;
         }
         // Keep a view stable through bursts of transition frames. Measure
         // the quiet gap since the last redraw, including frames we didn't
@@ -698,6 +840,42 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retina_overview_pins_one_redraw_and_expires_independently_of_ack_pacing() {
+        use crate::progressive::{MAX_REFERENCE_BYTES, SMALL_FRAME_BYTES};
+        let start = Instant::now();
+        let mut encoder = Encoder::default();
+        let mut frame = Frame {
+            pixels: vec![0; SMALL_FRAME_BYTES],
+            overview_started: Some(start),
+            ..Default::default()
+        };
+        assert_eq!(encoder.overview(&frame, start), Overview::Inactive);
+        frame.pixels.push(0);
+        assert_eq!(encoder.overview(&frame, start), Overview::Save(start));
+        encoder.pinned = Some(start);
+        encoder.saved = Some(Vec::new());
+        assert_eq!(
+            encoder.overview(&frame, start + OVERVIEW_WAIT),
+            Overview::Opening
+        );
+        let end = start + OVERVIEW_ANIMATION;
+        assert_eq!(encoder.overview(&frame, end), Overview::Recall);
+        assert_eq!(
+            encoder.overview(&frame, start + OVERVIEW_RECALL),
+            Overview::Inactive
+        );
+        frame.overview_started = Some(end);
+        assert_eq!(encoder.overview(&frame, end), Overview::Save(end));
+        // A failed allocation must not turn an old surface into a candidate.
+        assert_eq!(
+            encoder.overview(&frame, end + OVERVIEW_ANIMATION),
+            Overview::Inactive
+        );
+        frame.pixels.resize(MAX_REFERENCE_BYTES + 1, 0);
+        assert_eq!(encoder.overview(&frame, end), Overview::Inactive);
+    }
 
     #[test]
     fn local_edit_requires_one_bounded_changed_region() {
@@ -732,10 +910,10 @@ mod tests {
             pending: Some(Frame::default()),
             ..Queue::default()
         };
-        queue.recent.sent(1);
+        queue.recent.sent(1, 0);
         assert!(!queue.can_probe(&encoder, 1, ready));
         queue.recent.acknowledged(1, false);
-        queue.recent.sent(2);
+        queue.recent.sent(2, 0);
         assert!(!queue.can_probe(&encoder, 1, now));
         assert!(!queue.can_probe(&encoder, 2, ready));
         assert!(!queue.can_probe(&encoder, 1, ready + Duration::from_secs(1)));
@@ -750,7 +928,7 @@ mod tests {
         assert!(queue.finish_probe(frame, 0, false).is_none());
         assert!(!queue.can_probe(&encoder, 1, ready));
         queue.pending.as_mut().unwrap().inspected = false;
-        queue.recent.sent(3);
+        queue.recent.sent(3, 0);
         assert!(!queue.can_probe(&encoder, 1, ready));
         queue.recent.acknowledged(3, false);
         assert!(!queue.can_probe(&encoder, 1, ready));
@@ -786,8 +964,7 @@ mod tests {
         assert!(credit_exhausted(1, true));
     }
 
-    #[tokio::test]
-    async fn parked_worker_keeps_latest_pixels_and_invalidates_old_commits() {
+    fn parked_output(motion: bool) -> Output {
         let server =
             super::super::GraphicsPipelineServer::new(Box::new(super::super::GfxHandler {
                 ctx: Arc::new(Mutex::new(None)),
@@ -795,18 +972,80 @@ mod tests {
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let output = Output::new(
             (1, 1),
-            false,
+            motion,
             1_000_000,
             Arc::new(Mutex::new(server)),
             sender,
             Arc::default(),
         );
-        let session = output.0.clone();
         {
-            let mut queue = session.queue.lock().unwrap();
+            let mut queue = output.0.queue.lock().unwrap();
             queue.waiting_for_ack = true;
             queue.idle.as_mut().unwrap().surface = Some(7);
         }
+        output
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn overview_uses_the_existing_capture_slot_and_resets_on_pause() {
+        for motion in [true, false] {
+            let output = parked_output(motion);
+            let session = &output.0;
+            {
+                let mut q = session.queue.lock().unwrap();
+                q.recent = redraw_sample(500_000, 600).0;
+                // Input must return immediately when the worker owns the lock.
+                output.begin_overview();
+                assert!(q.recent.overview_until.is_none());
+            }
+            output.begin_overview();
+            for n in 1..=4 {
+                output.submit(&[n; 4], 4, false).unwrap();
+            }
+            {
+                let q = session.queue.lock().unwrap();
+                assert_eq!(q.recent.overview_until.is_some(), motion);
+                assert!(q.waiting_for_ack);
+                let frame = q.pending.as_ref().unwrap();
+                assert_eq!(frame.overview_started.is_some(), motion);
+                assert_eq!(frame.replaced, 3);
+                assert_eq!(frame.pixels, [4; 4]);
+            }
+            output.pause();
+            let q = session.queue.lock().unwrap();
+            assert!(q.recent.overview_until.is_none());
+            assert!(q.recent.overview_started.is_none());
+            assert!(q.pending.is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn suspended_ack_and_repaint_cancel_pending_overview() {
+        let output = parked_output(true);
+        output.begin_overview();
+        output.submit(&[0; 4], 4, false).unwrap();
+        // Keep a pending frame in the queue without starting a worker.
+        output.0.queue.lock().unwrap().waiting_for_ack = false;
+        output.acknowledged(0, true);
+        {
+            let mut queue = output.0.queue.lock().unwrap();
+            assert!(queue.recent.overview_started.is_none());
+            assert!(queue.pending.as_ref().unwrap().overview_started.is_none());
+            queue.waiting_for_ack = true;
+        }
+        output.begin_overview();
+        output.submit(&[0; 4], 4, true).unwrap();
+        let queue = output.0.queue.lock().unwrap();
+        assert!(queue.recent.overview_started.is_none());
+        assert!(queue.pending.as_ref().unwrap().overview_started.is_none());
+    }
+
+    #[tokio::test]
+    async fn parked_worker_keeps_latest_pixels_and_invalidates_old_commits() {
+        let output = parked_output(false);
+        let session = output.0.clone();
         output.submit(&[1; 4], 4, true).unwrap();
         output.submit(&[2; 4], 4, false).unwrap();
         {
@@ -834,21 +1073,21 @@ mod tests {
     #[test]
     fn missing_old_acks_do_not_throttle_a_restored_desktop() {
         let mut recent = RecentFrames::default();
-        recent.sent(u32::MAX - 1);
-        recent.sent(u32::MAX);
+        recent.sent(u32::MAX - 1, 0);
+        recent.sent(u32::MAX, 0);
         assert!(recent.full());
         // After a timeout, send the latest capture. Only that ACK arrives.
-        recent.sent(0);
+        recent.sent(0, 0);
         recent.acknowledged(0, false);
         assert!(!recent.full());
-        recent.sent(1);
+        recent.sent(1, 0);
         assert!(!recent.full());
-        recent.sent(2);
+        recent.sent(2, 0);
         recent.acknowledged(u32::MAX, false);
         assert!(recent.full());
         recent.acknowledged(1, false);
         assert!(!recent.full());
-        recent.sent(3);
+        recent.sent(3, 0);
         assert!(recent.full());
         recent.acknowledged(2, true);
         assert!(!recent.full());
@@ -860,15 +1099,100 @@ mod tests {
         assert_eq!(spacing(1_000_000, 2_000_000), Duration::from_millis(200));
     }
 
+    fn redraw_sample(bytes: usize, delay_ms: u64) -> (RecentFrames, Instant) {
+        let mut recent = RecentFrames::default();
+        recent.sent(1, bytes);
+        let ack = recent.ids[1].unwrap().1 + Duration::from_millis(delay_ms);
+        recent.acknowledged_at(1, false, ack);
+        (recent, ack)
+    }
+
+    #[test]
+    fn overview_needs_a_recent_slow_redraw_and_an_explicit_gesture() {
+        for (bytes, ms) in [(4_000, 600), (500_000, 35), (500_000, 290), (500_000, 480)] {
+            let (mut recent, now) = redraw_sample(bytes, ms);
+            recent.begin_overview(now);
+            assert!(recent.overview_until.is_none());
+        }
+        let (mut recent, now) = redraw_sample(450_000, 600);
+        assert!(recent.overview_until.is_none());
+        recent.begin_overview(now + Duration::from_secs(31));
+        assert!(recent.overview_until.is_none());
+        // A cumulative ACK discards an old frame without timing it.
+        recent.ids = [Some((2, now, 500_000)), Some((3, now, 1_000))];
+        recent.acknowledged_at(3, false, now + Duration::from_secs(32));
+        recent.begin_overview(now + Duration::from_secs(32));
+        assert!(recent.overview_until.is_none());
+    }
+
+    #[test]
+    fn overview_coalesces_motion_until_a_fixed_deadline() {
+        let (mut recent, now) = redraw_sample(450_000, 600);
+        recent.ids[1] = Some((2, now, 1_000));
+        let start = now + Duration::from_millis(13);
+        recent.acknowledged_at(2, false, start);
+        recent.begin_overview(start);
+        let mut frame = Frame::default();
+        for ms in [12, 36, 165, 340, 458] {
+            let t = start + Duration::from_millis(ms);
+            if frame.replaced > 0 {
+                assert!(recent.wait_for_overview(&frame, t));
+            }
+            if frame.latest.replace(t).is_some() {
+                frame.replaced += 1;
+            }
+            assert!(recent.wait_for_overview(&frame, t));
+        }
+        assert!(!recent.wait_for_overview(&frame, start + OVERVIEW_WAIT));
+        assert!(recent.overview_until.is_none());
+    }
+
+    #[test]
+    fn overview_releases_a_quiet_screen_and_never_delays_a_repaint() {
+        let (mut recent, now) = redraw_sample(500_000, 650);
+        recent.begin_overview(now);
+        let mut f = Frame {
+            latest: Some(now),
+            ..Frame::default()
+        };
+        assert!(recent.wait_for_overview(&f, now));
+        let quiet = now + Duration::from_millis(100);
+        assert!(!recent.wait_for_overview(&f, quiet));
+        f.latest = Some(quiet);
+        assert!(!recent.wait_for_overview(&f, quiet));
+        recent.begin_overview(quiet);
+        f.repaint = true;
+        assert!(!recent.wait_for_overview(&f, quiet));
+        assert!(recent.overview_until.is_none());
+    }
+
+    #[test]
+    fn overview_recovers_after_fast_redraw_or_ack_suspension() {
+        let (mut recent, now) = redraw_sample(500_000, 650);
+        recent.ids[1] = Some((2, now, 400_000));
+        let fast = now + Duration::from_millis(35);
+        recent.acknowledged_at(2, false, fast);
+        recent.begin_overview(fast);
+        assert!(recent.overview_until.is_none());
+
+        let (mut recent, now) = redraw_sample(500_000, 650);
+        recent.begin_overview(now);
+        assert!(recent.overview_until.is_some());
+        recent.acknowledged_at(1, true, now);
+        assert!(recent.overview_until.is_none());
+        recent.begin_overview(now);
+        assert!(recent.overview_until.is_none());
+    }
+
     #[test]
     fn scroll_backoff_requires_two_in_flight_and_recovers() {
         let mut recent = RecentFrames::default();
         let now = Instant::now();
         let late = now + Duration::from_millis(170);
-        recent.ids = [None, Some((3, now))];
+        recent.ids = [None, Some((3, now, 0))];
         recent.acknowledged_at(3, false, late);
         assert!(recent.slow_until.is_none());
-        recent.ids = [Some((4, now)), Some((5, late))];
+        recent.ids = [Some((4, now, 0)), Some((5, late, 0))];
         recent.acknowledged_at(3, false, late);
         assert!(recent.slow_until.is_none());
         recent.acknowledged_at(4, false, late);
@@ -893,7 +1217,7 @@ mod tests {
             ..Encoder::default()
         };
         let mut recent = RecentFrames::default();
-        recent.sent(8);
+        recent.sent(8, 0);
         let after = now + Duration::from_millis(80);
         assert!(!recent.pacing(&encoder, after));
         recent.acknowledged(7, false);
@@ -909,7 +1233,7 @@ mod tests {
         recent.acknowledged(8, false);
         assert!(!recent.pacing(&slower, now));
         assert!(!recent.pacing(&encoder, now));
-        recent.sent(9);
+        recent.sent(9, 0);
         recent.acknowledged(9, true);
         assert!(recent.pacing(&encoder, now));
         assert!(!recent.pacing(&encoder, after));
@@ -926,17 +1250,17 @@ mod tests {
             ..Encoder::default()
         };
         let mut recent = RecentFrames::default();
-        recent.sent(1);
+        recent.sent(1, 0);
         assert!(!recent.pacing(&encoder, soon)); // ACK support unknown
         recent.acknowledged(1, false);
-        recent.sent(2);
+        recent.sent(2, 0);
         assert!(recent.pacing(&encoder, soon));
         assert!(!recent.pacing(&encoder, late));
         recent.acknowledged(1, false);
         assert!(recent.pacing(&encoder, soon)); // stale ACK
         recent.acknowledged(2, false);
         assert!(!recent.pacing(&encoder, now)); // early ACK
-        recent.sent(3);
+        recent.sent(3, 0);
         recent.acknowledged(3, true);
         assert!(recent.pacing(&encoder, now));
         assert!(!recent.pacing(&encoder, soon));

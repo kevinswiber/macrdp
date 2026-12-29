@@ -31,29 +31,20 @@ fn row_key(line: &[u8]) -> Row<'_> {
     }
 }
 
-pub(super) fn displacement(
-    stride: usize,
-    old: &[u8],
-    new: &[u8],
-    dirty: &[RfxRectangle],
-) -> Option<(i32, bool)> {
-    // Only sample columns with enough vertical damage. Repeated lines (blank
-    // rows, borders etc.) cannot distinguish offsets and get no vote.
-    let mut columns = vec![0usize; (stride / 4).div_ceil(TILE)];
-    for r in dirty {
-        for x in (r.x..r.x + r.width).step_by(TILE) {
-            columns[usize::from(x) / TILE] += usize::from(r.height);
-        }
-    }
-    if columns.iter().all(|&height| height < 2 * TILE) {
-        return None;
-    }
+// Each 64-pixel column has its own row index. Split only large searches,
+// then rank shifts once across all columns. Leave room for capture and
+// the compositor. Tile workers start after this pass finishes.
+fn search_workers(columns: usize, rows: usize, cpus: usize) -> usize {
+    (columns * rows / 8192)
+        .min(columns)
+        .min(cpus.saturating_sub(4))
+        .clamp(1, 6)
+}
+
+fn vote(stride: usize, old: &[u8], new: &[u8], columns: &[usize]) -> [usize; 2 * MAX_SHIFT + 1] {
     let mut votes = [0usize; 2 * MAX_SHIFT + 1];
     let mut rows = HashMap::new();
-    for (i, height) in columns.into_iter().enumerate() {
-        if height < 2 * TILE {
-            continue;
-        }
+    for &i in columns {
         rows.clear();
         let x = i * TILE * 4;
         let end = (x + TILE * 4).min(stride);
@@ -89,11 +80,13 @@ pub(super) fn displacement(
                 continue;
             }
             let Some(&from) = rows.get(&Row::Exact(key)).or_else(|| {
+                // A uniform row would repeat the exact lookup that just missed.
                 if old.len() <= MAX_REFERENCE_BYTES {
-                    rows.get(&row_key(key))
-                } else {
-                    None
+                    if let pattern @ Row::Pattern(_) = row_key(key) {
+                        return rows.get(&pattern);
+                    }
                 }
+                None
             }) else {
                 continue;
             };
@@ -102,6 +95,52 @@ pub(super) fn displacement(
             }
         }
     }
+    votes
+}
+
+pub(super) fn displacement(
+    stride: usize,
+    old: &[u8],
+    new: &[u8],
+    dirty: &[RfxRectangle],
+) -> Option<(i32, bool)> {
+    // Only sample columns with enough vertical damage. Repeated lines (blank
+    // rows, borders etc.) cannot distinguish offsets and get no vote.
+    let mut columns = vec![0usize; (stride / 4).div_ceil(TILE)];
+    for r in dirty {
+        for x in (r.x..r.x + r.width).step_by(TILE) {
+            columns[usize::from(x) / TILE] += usize::from(r.height);
+        }
+    }
+    let mut count = 0;
+    for i in 0..columns.len() {
+        if columns[i] >= 2 * TILE {
+            columns[count] = i;
+            count += 1;
+        }
+    }
+    columns.truncate(count);
+    if columns.is_empty() {
+        return None;
+    }
+    let workers = search_workers(count, old.len() / stride, *super::CPUS);
+    let votes = if workers == 1 {
+        vote(stride, old, new, &columns)
+    } else {
+        // A worker failure can only cost us a copy opportunity. The
+        // unmodified dirty rectangles still cover every changed pixel.
+        let parts = super::parallel_chunks(&columns, workers, true, |part| {
+            Ok(vote(stride, old, new, part))
+        })
+        .ok()?;
+        let mut votes = [0; 2 * MAX_SHIFT + 1];
+        for part in parts {
+            for (total, n) in votes.iter_mut().zip(part) {
+                *total += n;
+            }
+        }
+        votes
+    };
     // A delayed frame can skip more than 256 rows. Keep the original
     // short-scroll decision independent of repeated patterns farther away.
     let short = &votes[MAX_SHIFT - NEAR..=MAX_SHIFT + NEAR];
@@ -726,6 +765,68 @@ pub(super) fn reference(
 mod tests {
     use crate::progressive::{encode_update, Motion};
     use ironrdp_graphics::progressive::ProgressiveDecoder;
+
+    #[test]
+    fn large_search_respects_cpu_and_column_limits() {
+        use super::search_workers;
+        assert_eq!(search_workers(38, 1580, 14), 6);
+        assert_eq!(search_workers(38, 1580, 8), 4);
+        assert_eq!(search_workers(38, 1580, 4), 1);
+        assert_eq!(search_workers(2, 1580, 14), 1);
+        assert_eq!(search_workers(2, 32768, 14), 2);
+    }
+
+    #[test]
+    fn retina_scroll_survives_a_missed_recall_and_exact_return_repairs_one_tile() {
+        const W: usize = 2048;
+        const H: usize = 1024;
+        let mut visible = vec![0; W * H * 4];
+        for (i, row) in visible
+            .as_chunks_mut::<{ W * 4 }>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            for p in row.as_chunks_mut::<4>().0 {
+                *p = [i as u8, (i >> 8) as u8, 16, 255];
+            }
+        }
+        let mut scroll = visible.clone();
+        scroll.rotate_left(W * 4 * 64);
+        let saved = [20, 30, 40, 255].repeat(W * H);
+        let motion = || {
+            Some(Motion {
+                surface: 1,
+                saved: Some((2, &saved)),
+                ..Default::default()
+            })
+        };
+        let update =
+            encode_update(W as u16, H as u16, &scroll, Some(&visible), 1, motion()).unwrap();
+        assert!(!update.copies.is_empty());
+        assert!(update.copies.iter().all(|c| c.source_surface_id == 1));
+
+        let mut target = saved.clone();
+        for edited in [false, true] {
+            if edited {
+                target[0] = 250;
+            }
+            let update =
+                encode_update(W as u16, H as u16, &target, Some(&scroll), 2, motion()).unwrap();
+            assert_eq!(update.copies.len(), 1);
+            assert_eq!(update.copies[0].source_surface_id, 2);
+            assert_eq!(update.copies[0].source_rectangle.bottom, H as u16);
+            assert_eq!(update.bitmap.is_some(), edited);
+            if let Some(data) = update.bitmap {
+                let mut decoder = ProgressiveDecoder::new();
+                let tiles = decoder
+                    .decode_bitmap(1, 0, W as u16, H as u16, &data)
+                    .unwrap();
+                assert_eq!(tiles.len(), 1);
+                assert_eq!((tiles[0].x_idx, tiles[0].y_idx), (0, 0));
+            }
+        }
+    }
 
     #[test]
     fn overlay_reuse_tracks_original_edges_and_paints_the_next_level() {

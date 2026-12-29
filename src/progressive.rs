@@ -27,8 +27,8 @@ pub(crate) const MAX_REPAIRS: usize = 24;
 pub(crate) const MAX_LARGE_REPAIRS: usize = 32;
 pub(crate) const MAX_LARGE_REPAIR_PIXELS: usize = 512 * 1024;
 
-// Permit one larger host-side motion reference for Retina frames. Keep
-// the two offscreen client surfaces and whole-image trials at the old cap.
+// Allow two saved surfaces for smaller frames or one for a Retina
+// overview. Both policies cap the combined client pixel buffers at 16 MB.
 pub(crate) const SMALL_FRAME_BYTES: usize = 8_000_000;
 pub(crate) const MAX_REFERENCE_BYTES: usize = 16_000_000;
 
@@ -290,6 +290,9 @@ pub(crate) fn encode(
 
 #[derive(Default)]
 pub(crate) struct Motion<'a> {
+    /// A Retina overview can restore a whole view. Avoid searching
+    /// for a vertical scroll while windows are resizing independently.
+    pub opening: bool,
     pub surface: u16,
     /// Source samples for the current client image when they differ from
     /// the last capture. The capture itself still determines new damage.
@@ -356,6 +359,7 @@ pub(crate) fn encode_update(
         (
             Some(Motion {
                 surface,
+                opening,
                 represented: source,
                 saved,
                 older,
@@ -395,13 +399,23 @@ pub(crate) fn encode_update(
                 let mut copy_source = old;
                 let mut best = rects.clone();
                 let mut contested = false;
-                if let Some((dy, multiple)) = motion::displacement(stride, old, bgra, &rects) {
+                let animation = opening && changed * 4 >= u64::from(width) * u64::from(height);
+                let shift = if animation {
+                    None
+                } else {
+                    motion::displacement(stride, old, bgra, &rects)
+                };
+                if let Some((dy, multiple)) = shift {
                     contested = multiple;
                     copies = motion::split(surface, surface, width, dy, old, bgra, &mut best);
                 }
                 // A good scroll in one pane can lose to a saved view covering
                 // both. Compare using the original damage, before trimming.
-                if copies.is_empty() || (contested && !best.is_empty()) {
+                // The single Retina snapshot is for whole-view recalls only.
+                // On a miss, a real scroll can still use the visible surface.
+                if bgra.len() <= SMALL_FRAME_BYTES
+                    && (copies.is_empty() || (contested && !best.is_empty()))
+                {
                     for (id, reference) in available {
                         let mut residual = rects.clone();
                         let candidate =
@@ -555,6 +569,18 @@ fn padding_rows(bgra: &[u8], stride: usize, x: u16, y: u16, w: u16, h: u16) -> (
     (first, last - first)
 }
 
+// A Retina redraw can involve nearly a thousand independent tiles. Keep
+// the original four-way split for smaller updates and on smaller Macs.
+// On larger hosts leave at least four logical CPUs for capture and other
+// work. The thread running the encoder counts as one of the workers.
+fn tile_workers(tiles: usize, cpus: usize) -> usize {
+    if tiles < 192 {
+        4
+    } else {
+        cpus.saturating_sub(4).clamp(4, 8)
+    }
+}
+
 fn encode_batches(
     bgra: &[u8],
     stride: usize,
@@ -577,15 +603,37 @@ fn encode_batches(
     if !parallel || jobs.len() < 48 {
         return Ok(vec![run(jobs)?]);
     }
+    let workers = tile_workers(jobs.len(), *CPUS);
+    parallel_chunks(jobs, workers, jobs.len() >= 192, run)
+}
+
+static CPUS: std::sync::LazyLock<usize> =
+    std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(4, usize::from));
+
+// Both passes use the caller for the first chunk. Only large updates need
+// the additional threads to match the encoder's user-initiated QoS.
+fn parallel_chunks<T: Sync, U: Send>(
+    jobs: &[T],
+    workers: usize,
+    interactive: bool,
+    run: impl Fn(&[T]) -> Result<U> + Sync,
+) -> Result<Vec<U>> {
+    let run = &run;
     std::thread::scope(|scope| {
-        let mut parts = jobs.chunks(jobs.len().div_ceil(4));
+        let mut parts = jobs.chunks(jobs.len().div_ceil(workers));
         let first = parts.next().unwrap();
         let handles: Vec<_> = parts
             .map(|part| {
                 // Thread creation is optional. Run locally on resource pressure.
                 (
                     part,
-                    std::thread::Builder::new().spawn_scoped(scope, move || run(part)),
+                    std::thread::Builder::new().spawn_scoped(scope, move || {
+                        if interactive {
+                            #[cfg(target_os = "macos")]
+                            crate::boost_thread_qos();
+                        }
+                        run(part)
+                    }),
                 )
             })
             .collect();
@@ -594,7 +642,7 @@ fn encode_batches(
             output.push(match handle {
                 Ok(worker) => worker
                     .join()
-                    .map_err(|_| anyhow::anyhow!("Progressive tile worker panicked"))??,
+                    .map_err(|_| anyhow::anyhow!("Progressive worker panicked"))??,
                 Err(_) => run(part)?,
             });
         }
@@ -632,10 +680,11 @@ fn encode_tile(
         let src = bgra[start..start + usize::from(job.width) * 4]
             .as_chunks::<4>()
             .0;
-        let pixels = src.iter().chain(std::iter::repeat(src.last().unwrap()));
-        for (out, &[b, g, r, _]) in dst.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+        let (pixels, padding) = dst.as_chunks_mut::<4>().0.split_at_mut(src.len());
+        for (out, &[b, g, r, _]) in pixels.iter_mut().zip(src) {
             *out = [r, g, b, 255];
         }
+        padding.fill(*pixels.last().unwrap());
     }
     let mut components = [[0i16; COEFFICIENTS_PER_COMPONENT]; 3];
     let [y, cb, cr] = &mut components;
@@ -784,8 +833,18 @@ mod tests {
     }
 
     #[test]
+    fn extra_tile_workers_require_a_large_redraw_and_spare_cores() {
+        assert_eq!(tile_workers(191, 14), 4);
+        assert_eq!(tile_workers(192, 4), 4);
+        assert_eq!(tile_workers(900, 8), 4);
+        assert_eq!(tile_workers(900, 10), 6);
+        assert_eq!(tile_workers(900, 14), 8);
+        assert_eq!(tile_workers(900, 32), 8);
+    }
+
+    #[test]
     fn parallel_full_repaints_match_serial_bytes_including_clipped_tiles() {
-        for (w, h) in [(577u16, 315u16), (513, 421)] {
+        for (w, h) in [(577u16, 315u16), (513, 421), (1021, 763)] {
             let pixels: Vec<_> = (0..usize::from(w) * usize::from(h))
                 .flat_map(|i| [i as u8, (i / 431) as u8, (i / 27) as u8, 255])
                 .collect();
@@ -823,6 +882,7 @@ mod tests {
                 surface: 3,
                 saved: Some((4, &saved)),
                 older: None,
+                opening: false,
                 represented: None,
             }),
         )
@@ -870,6 +930,7 @@ mod tests {
                 surface: 7,
                 saved: Some((9, &saved)),
                 older: None,
+                opening: false,
                 represented: Some(&source),
             }),
         )

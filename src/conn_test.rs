@@ -3034,6 +3034,7 @@ async fn progressive_session(motion: bool) -> Result<()> {
         confirmed: bool,
         completed: usize,
         payloads: Vec<usize>,
+        corner: Option<[u8; 4]>,
         lossless: Vec<(ironrdp_pdu::geometry::ExclusiveRectangle, Vec<u8>)>,
         origins: Vec<(u16, u16)>,
         moves: Vec<i32>,
@@ -3079,6 +3080,9 @@ async fn progressive_session(motion: bool) -> Result<()> {
         fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
             let mut received = self.0.lock().unwrap();
             let r = &update.destination_rectangle;
+            if (r.left, r.top) == (0, 0) {
+                received.corner = Some(update.data[..4].try_into().unwrap());
+            }
             if update.codec_id == ironrdp_egfx::pdu::Codec1Type::ClearCodec {
                 assert!(received.completed >= 20);
                 received.lossless.push((r.clone(), update.data.clone()));
@@ -3428,6 +3432,65 @@ async fn progressive_session(motion: bool) -> Result<()> {
                     state.lossless.clear();
                     state.origins.clear();
                 }
+
+                // Hold the client read of a real, large redraw long enough to
+                // exercise the slow-ACK path. The duplex stream never leaves
+                // this process. Wait for the ACK to cross back to the server
+                // before telling the worker that Mission Control is opening.
+                async fn wait_for_count(gfx: &crate::h264::Gfx, count: u32) -> Result<()> {
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while gfx.frames_in_flight() != count {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await?;
+                    Ok(())
+                }
+                wait_for_count(&gfx, 0).await?;
+                let mut seed = 42u32;
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    pixel.copy_from_slice(&(seed | 0xff00_0000).to_le_bytes());
+                }
+                assert!(gfx.submit_bgra(&pixels, stride, false, false)?);
+                wait_for_count(&gfx, 1).await?;
+                tokio::time::sleep(Duration::from_millis(550)).await;
+                pump_until(
+                    &mut framed,
+                    &mut channels,
+                    result.user_channel_id,
+                    Duration::from_secs(10),
+                    || received.lock().unwrap().completed == 26,
+                    "delayed redraw",
+                )
+                .await?;
+                wait_for_count(&gfx, 0).await?;
+                {
+                    let mut state = received.lock().unwrap();
+                    assert!(*state.payloads.last().unwrap() >= 192 * 1024);
+                    state.origins.clear();
+                    state.corner = None;
+                }
+
+                gfx.overview_hint().begin();
+                for level in [40, 100, 160, 220] {
+                    pixels.fill(level);
+                    assert!(gfx.submit_bgra(&pixels, stride, false, false)?);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                assert_eq!(gfx.frames_in_flight(), 0);
+                pump_until(
+                    &mut framed,
+                    &mut channels,
+                    result.user_channel_id,
+                    Duration::from_secs(10),
+                    || received.lock().unwrap().completed == 27,
+                    "settled overview",
+                )
+                .await?;
+                wait_for_count(&gfx, 0).await?;
+                let corner = received.lock().unwrap().corner.unwrap();
+                assert!(corner[..3].iter().all(|c| c.abs_diff(220) <= 2));
             }
             let state = received.lock().unwrap();
             println!(

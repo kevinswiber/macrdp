@@ -9,9 +9,11 @@ type Delta = (i32, i32);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Display {
+    pub viewport: Option<crate::adaptive_mirror::Viewport>,
     pub desktop: (u16, u16),
     pub bounds: (f64, f64, f64, f64),
     pub letterbox: bool,
+    pub mirror: bool,
 }
 
 impl Display {
@@ -22,6 +24,25 @@ impl Display {
         let y = u16::try_from(c.y).ok()?;
         if x >= w || y >= h || sw < 1. || sh < 1. {
             return None;
+        }
+        if let Some(view) = self.viewport {
+            // During a mode switch the panel bounds and capture can update
+            // on different frames. Wait for the same 2x geometry.
+            if (ox, oy, sw * 2., sh * 2.)
+                != (0., 0., f64::from(view.size.0), f64::from(view.size.1))
+            {
+                return None;
+            }
+            let (x, y) = view.local(x, y)?;
+            return Some((f64::from(x) / 2., f64::from(y) / 2.));
+        }
+        if self.mirror && self.letterbox {
+            let (left, top, width, height) = super::fitted_picture(w.into(), h.into(), sw, sh);
+            if !(left..left + width).contains(&f64::from(x))
+                || !(top..top + height).contains(&f64::from(y))
+            {
+                return None;
+            }
         }
         let (x, y) = super::map_client_to_display(x, y, w, h, sw, sh, self.letterbox);
         Some((ox + x, oy + y))
@@ -44,6 +65,7 @@ pub(super) enum Action {
     Release,
     RevealDock(Point),
     BringWindow,
+    MissionControl,
     Scroll {
         start: Option<Point>,
         delta: Delta,
@@ -96,12 +118,55 @@ struct Contact {
     up: bool,
 }
 
+/// A contact can outlive a canceled gesture. Keep tracking IDs until lift
+/// even when the recognizer rejected a third finger or a tap in a margin.
 #[derive(Default)]
 pub(super) struct Gesture {
-    // At most two. Frames can update only one contact or list them in either order.
+    active: std::collections::HashSet<u8>,
+    stroke: Stroke,
+}
+
+impl Gesture {
+    pub(super) fn dragging(&self) -> bool {
+        self.stroke.dragging()
+    }
+
+    pub(super) fn cancel(&mut self) -> Action {
+        self.active.clear();
+        self.stroke.cancel()
+    }
+
+    pub(super) fn contact_count(&self) -> usize {
+        self.active.len()
+    }
+
+    pub(super) fn frame(&mut self, frame: &TouchFrame, display: Display, now: Duration) -> Action {
+        let draining = !self.active.is_empty() && self.stroke.contacts.is_empty();
+        // A frame may omit unchanged fingers. Track by ID, never by order.
+        for c in &frame.contacts {
+            let flags = c.contact_flags;
+            if flags.is_legal() && flags.contains(Flags::INCONTACT) {
+                self.active.insert(c.contact_id);
+            } else {
+                self.active.remove(&c.contact_id);
+            }
+        }
+        if draining {
+            return Action::None;
+        }
+        self.stroke.frame(frame, display, now)
+    }
+}
+
+#[derive(Default)]
+struct Stroke {
+    // At most three. Frames can update only one contact or list them in either order.
     contacts: Vec<Contact>,
     // Runs from the first down, even when the second finger resets the pan origin.
     edge_tap: Option<(Edge, Duration)>,
+    // The first down remains the time origin even as fingers join. Once a
+    // scroll or pinch starts, this stroke can no longer open Mission Control.
+    swipe_start: Option<Duration>,
     mode: Mode,
     origin: Point,
     last: Point,
@@ -118,8 +183,10 @@ const SLOP: f64 = 6.;
 // The Dock still uses the last 64 points, including on smaller displays.
 const WINDOW_BAND: std::ops::Range<f64> = 32.0..112.0;
 const DOCK_BAND: f64 = 64.;
-const EDGE_JOIN: Duration = Duration::from_millis(120);
+const CONTACT_JOIN: Duration = Duration::from_millis(120);
 const EDGE_TAP: Duration = Duration::from_millis(300);
+const SWIPE_TIME: Duration = Duration::from_millis(900);
+const SWIPE_UP: f64 = 56.; // Mac points, per finger
 
 #[derive(Clone, Copy, PartialEq)]
 enum Edge {
@@ -130,11 +197,14 @@ enum Edge {
 impl Display {
     fn edge(self, y: f64) -> Option<Edge> {
         let (_, top, _, height) = self.bounds;
-        if self.letterbox || height < 2. * DOCK_BAND {
+        if (!self.mirror && self.letterbox) || height < 2. * DOCK_BAND {
             None
         } else if y >= top + height - DOCK_BAND {
             Some(Edge::Bottom)
-        } else if height >= WINDOW_BAND.end + DOCK_BAND && WINDOW_BAND.contains(&(y - top)) {
+        } else if !self.mirror
+            && height >= WINDOW_BAND.end + DOCK_BAND
+            && WINDOW_BAND.contains(&(y - top))
+        {
             Some(Edge::Top)
         } else {
             None
@@ -146,16 +216,12 @@ fn distance(a: Point, b: Point) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
-impl Gesture {
-    pub(super) fn paired(&self) -> bool {
-        self.contacts.len() == 2
-    }
-
-    pub(super) fn dragging(&self) -> bool {
+impl Stroke {
+    fn dragging(&self) -> bool {
         self.mode == Mode::Drag
     }
 
-    pub(super) fn cancel(&mut self) -> Action {
+    fn cancel(&mut self) -> Action {
         let drag = self.dragging();
         *self = Self::default();
         if drag {
@@ -165,7 +231,31 @@ impl Gesture {
         }
     }
 
-    pub(super) fn frame(&mut self, frame: &TouchFrame, display: Display, now: Duration) -> Action {
+    fn three_finger_swipe(&mut self, now: Duration) -> Action {
+        if self
+            .swipe_start
+            .is_none_or(|t| now.saturating_sub(t) > SWIPE_TIME)
+        {
+            return self.cancel();
+        }
+        if !self.contacts.iter().all(|p| p.up) {
+            return Action::None;
+        }
+        // Check each finger, not just the centroid: a stationary third
+        // contact alongside a two-finger pan must not switch desktops.
+        let upward = self.contacts.iter().all(|p| {
+            let up = p.down.1 - p.at.1;
+            up >= SWIPE_UP && up >= (p.down.0 - p.at.0).abs() * 1.5
+        });
+        *self = Self::default();
+        if upward {
+            Action::MissionControl
+        } else {
+            Action::None
+        }
+    }
+
+    fn frame(&mut self, frame: &TouchFrame, display: Display, now: Duration) -> Action {
         let mut begin = false;
         for c in &frame.contacts {
             let flags = c.contact_flags;
@@ -183,7 +273,19 @@ impl Gesture {
                 return self.cancel();
             };
             if flags.contains(Flags::DOWN) {
-                if active.is_some() || self.contacts.len() == 2 || self.dragging() {
+                if active.is_some() || self.contacts.len() == 3 || self.dragging() {
+                    return self.cancel();
+                }
+                if self.contacts.is_empty() {
+                    self.swipe_start = Some(now);
+                } else if self.mode != Mode::Pending || self.contacts.iter().any(|p| p.up) {
+                    self.swipe_start = None;
+                }
+                if self.contacts.len() == 2
+                    && self
+                        .swipe_start
+                        .is_none_or(|t| now.saturating_sub(t) > CONTACT_JOIN)
+                {
                     return self.cancel();
                 }
                 let edge = display.edge(at.1);
@@ -191,7 +293,7 @@ impl Gesture {
                     edge.map(|e| (e, now))
                 } else {
                     self.edge_tap.filter(|&(first, t)| {
-                        Some(first) == edge && now.saturating_sub(t) <= EDGE_JOIN
+                        Some(first) == edge && now.saturating_sub(t) <= CONTACT_JOIN
                     })
                 };
                 self.contacts.push(Contact {
@@ -214,6 +316,16 @@ impl Gesture {
                 // Ignore the remaining finger after a multi-contact release.
                 return self.cancel();
             }
+        }
+        // A third finger claims the whole stroke, including staggered lifts.
+        // It must never fall back into zoom, a Dock tap or a click.
+        if self.contacts.len() == 3 {
+            // A replacement in the same frame as a lift is still a pair,
+            // regardless of the order of the records.
+            if begin && self.contacts.iter().any(|p| p.up) {
+                return self.cancel();
+            }
+            return self.three_finger_swipe(now);
         }
         let (center, span) = match self.contacts.as_slice() {
             [a] => (a.at, 0.),
@@ -345,8 +457,10 @@ impl Gesture {
 mod tests {
     use super::*;
     const SCREEN: Display = Display {
+        viewport: None,
         desktop: (2388, 1580),
         bounds: (-1194., 100., 1194., 790.),
+        mirror: false,
         letterbox: false,
     };
 
@@ -368,6 +482,324 @@ mod tests {
     }
 
     #[test]
+    fn count_actual_contacts_across_partial_frames_without_triggering_a_gesture() {
+        let mut g = Gesture::default();
+        let mut observe = |contacts| {
+            assert_eq!(send(&mut g, 0, contacts), Action::None);
+            g.contact_count()
+        };
+        assert_eq!(observe(vec![down(1, 300, 1500)]), 1);
+        assert_eq!(observe(vec![moved(1, 300, 1500)]), 1);
+        assert_eq!(observe(vec![down(2, 400, 1500)]), 2);
+        assert_eq!(observe(vec![down(3, 500, 1500), up(1, 300, 1500)]), 2);
+        assert_eq!(
+            observe(vec![TouchContact::new(
+                2,
+                0,
+                0,
+                Flags::UP | Flags::CANCELED
+            )]),
+            1
+        );
+        assert_eq!(observe(vec![down(1, 300, 1500)]), 2);
+        assert_eq!(observe(vec![down(2, 400, 1500)]), 3);
+        assert_eq!(observe(vec![down(255, 600, 1500)]), 4);
+    }
+
+    #[test]
+    fn extra_contacts_cannot_restart_a_canceled_gesture() {
+        let mut g = Gesture::default();
+        for id in 1..=4 {
+            assert_eq!(send(&mut g, 0, vec![down(id, 300, 1500)]), Action::None);
+        }
+        for id in (1..=4).rev() {
+            assert_eq!(send(&mut g, 60, vec![up(id, 300, 1500)]), Action::None);
+        }
+        send(&mut g, 70, vec![down(1, 300, 1500)]);
+        assert!(matches!(
+            send(&mut g, 110, vec![up(1, 300, 1500)]),
+            Action::Click { right: false, .. }
+        ));
+    }
+
+    fn trio(event: fn(u8, i32, i32) -> TouchContact, dx: i32, y: i32) -> Vec<TouchContact> {
+        [(8, 500), (1, 650), (4, 800)]
+            .into_iter()
+            .map(|(id, x)| event(id, x + dx, y))
+            .collect()
+    }
+
+    #[test]
+    fn mission_control_waits_for_three_clean_lifts_and_fires_once() {
+        let mut g = Gesture::default();
+        // Staggered arrival, updates in a different order, staggered lift.
+        assert_eq!(send(&mut g, 0, vec![down(8, 500, 1100)]), Action::None);
+        assert_eq!(send(&mut g, 25, vec![down(1, 650, 1100)]), Action::None);
+        assert_eq!(send(&mut g, 70, vec![down(4, 800, 1100)]), Action::None);
+        let mut moving = trio(moved, 20, 875);
+        moving.reverse();
+        assert_eq!(send(&mut g, 130, moving), Action::None);
+        assert_eq!(send(&mut g, 175, vec![up(1, 676, 850)]), Action::None);
+        assert_eq!(send(&mut g, 180, vec![up(8, 520, 851)]), Action::None);
+        assert_eq!(
+            send(&mut g, 196, vec![up(4, 824, 845)]),
+            Action::MissionControl
+        );
+        assert_eq!(send(&mut g, 197, vec![up(4, 824, 845)]), Action::None);
+        assert_eq!(g.contact_count(), 0);
+    }
+
+    #[test]
+    fn mission_control_uses_mac_points_and_accepts_coalesced_updates() {
+        for display in [
+            SCREEN,
+            Display {
+                mirror: true,
+                bounds: (0., 0., 1147., 745.),
+                viewport: Some(crate::adaptive_mirror::Viewport {
+                    left: 47,
+                    top: 45,
+                    size: (2294, 1490),
+                }),
+                ..SCREEN
+            },
+            Display {
+                mirror: true,
+                bounds: (0., 0., 1194., 790.),
+                letterbox: true,
+                ..SCREEN
+            },
+        ] {
+            for (rise, expected) in [(111, Action::None), (112, Action::MissionControl)] {
+                let mut g = Gesture::default();
+                let mut step =
+                    |t, e| g.frame(&TouchFrame::new(0, e), display, Duration::from_millis(t));
+                // Even a start in the Dock band must never send a hover too.
+                assert_eq!(step(5, trio(down, 0, 1500)), Action::None);
+                assert_eq!(step(210, trio(up, 30, 1500 - rise)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn mission_control_skips_taps_other_directions_holds_and_one_stationary_finger() {
+        for (dx, y, ms) in [
+            (0, 1000, 100),
+            (0, 1200, 240),
+            (240, 810, 250),
+            (350, 1000, 260),
+            (0, 650, 901),
+        ] {
+            let mut g = Gesture::default();
+            send(&mut g, 0, trio(down, 0, 1000));
+            assert_eq!(send(&mut g, ms, trio(up, dx, y)), Action::None);
+        }
+        let mut g = Gesture::default();
+        send(&mut g, 0, trio(down, 0, 1000));
+        assert_eq!(
+            send(
+                &mut g,
+                160,
+                vec![up(1, 650, 1000), up(8, 500, 640), up(4, 800, 640)]
+            ),
+            Action::None
+        );
+    }
+
+    #[test]
+    fn mission_control_never_takes_over_an_existing_gesture() {
+        for prior in [
+            None,
+            Some(vec![moved(8, 500, 940), moved(1, 650, 940)]),
+            Some(vec![moved(8, 440, 1000), moved(1, 710, 1000)]),
+        ] {
+            let mut g = Gesture::default();
+            send(&mut g, 0, vec![down(8, 500, 1000), down(1, 650, 1000)]);
+            let join = if let Some(moves) = prior {
+                assert!(matches!(
+                    send(&mut g, 30, moves),
+                    Action::Scroll { .. } | Action::ZoomIn
+                ));
+                40
+            } else {
+                121
+            };
+            assert_eq!(send(&mut g, join, vec![down(4, 800, 1000)]), Action::None);
+            assert_eq!(send(&mut g, 230, trio(up, 0, 800)), Action::None);
+        }
+    }
+
+    #[test]
+    fn mission_control_aborts_for_cancellation_a_fourth_finger_or_invalid_input() {
+        for bad in [
+            vec![TouchContact::new(1, 650, 800, Flags::UP | Flags::CANCELED)],
+            vec![down(3, 940, 840)],
+            vec![moved(1, -1, 800)],
+        ] {
+            let mut g = Gesture::default();
+            send(&mut g, 0, trio(down, 0, 1000));
+            assert_eq!(send(&mut g, 90, trio(moved, 0, 800)), Action::None);
+            assert_eq!(send(&mut g, 100, bad), Action::None);
+            assert_eq!(send(&mut g, 160, trio(up, 0, 800)), Action::None);
+        }
+        let mut g = Gesture::default();
+        send(&mut g, 0, trio(down, 0, 1000));
+        assert_eq!(g.cancel(), Action::None);
+        assert_eq!(send(&mut g, 120, trio(up, 0, 800)), Action::None);
+    }
+
+    #[test]
+    fn a_replacement_finger_is_not_a_third_simultaneous_contact() {
+        for reverse in [true, false] {
+            let mut g = Gesture::default();
+            send(&mut g, 0, vec![down(8, 500, 1000), down(1, 650, 1000)]);
+            let mut replace = vec![down(4, 800, 1000), up(1, 650, 800)];
+            if reverse {
+                replace.reverse();
+            }
+            assert_eq!(send(&mut g, 50, replace), Action::None);
+            assert_eq!(
+                send(&mut g, 120, vec![up(8, 500, 800), up(4, 800, 800)]),
+                Action::None
+            );
+        }
+    }
+
+    #[test]
+    fn a_swipe_into_a_mirror_border_drains_until_lift_then_accepts_a_tap() {
+        let d = Display {
+            mirror: true,
+            desktop: (1200, 1800),
+            bounds: (0., 0., 1200., 800.),
+            letterbox: true,
+            ..SCREEN
+        };
+        let mut g = Gesture::default();
+        let mut step =
+            |ms, contacts| g.frame(&TouchFrame::new(0, contacts), d, Duration::from_millis(ms));
+        assert_eq!(step(0, trio(down, 0, 800)), Action::None);
+        assert_eq!(step(90, trio(moved, 0, 600)), Action::None);
+        assert_eq!(step(120, vec![moved(8, 500, 499)]), Action::None);
+        assert_eq!(step(200, trio(up, 0, 520)), Action::None);
+        assert_eq!(step(340, vec![down(8, 500, 900)]), Action::None);
+        assert!(matches!(
+            step(420, vec![up(8, 500, 900)]),
+            Action::Click { right: false, .. }
+        ));
+    }
+
+    #[test]
+    fn adaptive_mirror_skips_padding_and_releases_drag_in_margin() {
+        let d = Display {
+            viewport: Some(crate::adaptive_mirror::Viewport {
+                left: 47,
+                top: 45,
+                size: (2294, 1490),
+            }),
+            bounds: (0., 0., 1147., 745.),
+            mirror: true,
+            ..SCREEN
+        };
+        assert_eq!(d.map(&down(1, 47, 45)), Some((0., 0.)));
+        assert_eq!(d.map(&down(1, 1194, 790)), Some((573.5, 372.5)));
+        assert_eq!(d.map(&down(1, 2340, 1534)), Some((1146.5, 744.5)));
+        assert_eq!(d.map(&down(1, 47, 44)), None);
+        let mut g = Gesture::default();
+        let mut frame = |t, c| g.frame(&TouchFrame::new(0, vec![c]), d, Duration::from_millis(t));
+        assert_eq!(frame(0, down(1, 25, 800)), Action::None);
+        assert_eq!(frame(2, down(2, 125, 800)), Action::None);
+        assert_eq!(frame(8, up(2, 125, 800)), Action::None);
+        assert_eq!(frame(10, up(1, 25, 800)), Action::None);
+        assert_eq!(frame(100, down(1, 247, 245)), Action::None);
+        assert_eq!(
+            frame(550, moved(1, 289, 245)),
+            Action::BeginDrag {
+                at: (100., 100.),
+                to: (121., 100.)
+            }
+        );
+        assert_eq!(frame(560, moved(1, 46, 245)), Action::Release);
+        assert_eq!(frame(580, up(1, 46, 245)), Action::None);
+    }
+
+    fn pair_tap(display: Display, x: i32, y: i32) -> Action {
+        let mut g = Gesture::default();
+        let start = TouchFrame::new(0, vec![down(1, x, y), down(2, x + 100, y)]);
+        let end = TouchFrame::new(0, vec![up(2, x + 100, y), up(1, x, y)]);
+        assert_eq!(g.frame(&start, display, Duration::ZERO), Action::None);
+        g.frame(&end, display, Duration::from_millis(80))
+    }
+
+    #[test]
+    fn adaptive_mirror_dock_band_starts_at_the_picture_edge() {
+        let display = Display {
+            mirror: true,
+            viewport: Some(crate::adaptive_mirror::Viewport {
+                left: 47,
+                top: 45,
+                size: (2294, 1490),
+            }),
+            bounds: (0., 0., 1147., 745.),
+            ..SCREEN
+        };
+        for y in [1407, 1470, 1534] {
+            assert_eq!(pair_tap(display, 500, y), Action::RevealDock((573., 744.)));
+        }
+        for (x, y) in [
+            (500, 189),
+            (500, 1406),
+            (500, 1535),
+            (46, 1470),
+            (2241, 1470),
+        ] {
+            assert_eq!(pair_tap(display, x, y), Action::None);
+        }
+        let stale = Display {
+            bounds: (0., 0., 1512., 982.),
+            ..display
+        };
+        assert_eq!(stale.map(&down(1, 500, 1470)), None);
+    }
+
+    #[test]
+    fn scaled_mirror_taps_work_inside_the_picture_only() {
+        let portrait = Display {
+            mirror: true,
+            viewport: None,
+            desktop: (1200, 1800),
+            bounds: (0., 0., 1200., 800.),
+            letterbox: true,
+        };
+        // The picture occupies y = 500..1300. Ignore the bars even for a
+        // single tap, and never request a window move from a mirror.
+        assert_eq!(
+            pair_tap(portrait, 300, 1250),
+            Action::RevealDock((600., 799.))
+        );
+        for y in [499, 572, 1235, 1300, 1750] {
+            assert_eq!(pair_tap(portrait, 300, y), Action::None);
+        }
+        assert_eq!(portrait.map(&down(1, 300, 1300)), None);
+        let wide = Display {
+            desktop: (1600, 800),
+            ..portrait
+        };
+        assert_eq!(pair_tap(wide, 200, 765), Action::RevealDock((600., 799.)));
+        for x in [199, 1300] {
+            assert_eq!(pair_tap(wide, x, 765), Action::None);
+        }
+        for letterbox in [true, false] {
+            let full = Display {
+                desktop: (2400, 1600),
+                letterbox,
+                ..portrait
+            };
+            assert_eq!(pair_tap(full, 500, 1500), Action::RevealDock((600., 799.)));
+            assert_eq!(pair_tap(full, 500, 144), Action::None);
+        }
+    }
+
+    #[test]
     fn only_a_stationary_pair_at_the_top_requests_one_window() {
         for (y, expected) in [
             (0, Action::None),
@@ -381,9 +813,9 @@ mod tests {
         ] {
             let mut g = Gesture::default();
             send(&mut g, 0, vec![down(1, 350, 74)]);
-            assert!(!g.paired());
+            assert_eq!(g.contact_count(), 1);
             send(&mut g, 40, vec![down(2, 480, y)]);
-            assert!(g.paired());
+            assert_eq!(g.contact_count(), 2);
             assert_eq!(send(&mut g, 100, vec![up(2, 480, y)]), Action::None);
             assert_eq!(send(&mut g, 120, vec![up(1, 350, 74)]), expected);
         }
@@ -409,8 +841,10 @@ mod tests {
     fn inset_gesture_scales_with_the_desktop_and_skips_letterboxing() {
         for (w, h, scale) in [(1194, 790, 2), (834, 1150, 2), (1194, 790, 1)] {
             let mut display = Display {
+                viewport: None,
                 desktop: ((w * scale) as u16, (h * scale) as u16),
                 bounds: (1512., -200., f64::from(w), f64::from(h)),
+                mirror: false,
                 letterbox: false,
             };
             for letterbox in [false, true] {
@@ -457,8 +891,10 @@ mod tests {
         for (w, h) in [(1194, 790), (834, 1150)] {
             for letterbox in [true, false] {
                 let display = Display {
+                    viewport: None,
                     desktop: ((w * 2) as u16, (h * 2) as u16),
                     bounds: (1512., 0., f64::from(w), f64::from(h)),
+                    mirror: false,
                     letterbox,
                 };
                 let mut g = Gesture::default();

@@ -11,7 +11,10 @@ use objc2::rc::autoreleasepool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub(in crate::input) struct Factory(pub(in crate::input) MacInputHandler);
+pub(in crate::input) struct Factory {
+    pub(in crate::input) input: MacInputHandler,
+    pub(in crate::input) overview: Option<crate::h264::OverviewHint>,
+}
 
 impl ServerEventSender for Factory {
     fn set_sender(&mut self, _: tokio::sync::mpsc::UnboundedSender<ServerEvent>) {}
@@ -20,7 +23,8 @@ impl ServerEventSender for Factory {
 impl RdpeiServerFactory for Factory {
     fn build_server(&self) -> RdpeiServer {
         RdpeiServer::new(Box::new(Channel {
-            input: self.0.clone(),
+            input: self.input.clone(),
+            overview: self.overview.clone(),
             owner: Arc::new(()),
             start: Instant::now(),
         }))
@@ -29,6 +33,7 @@ impl RdpeiServerFactory for Factory {
 
 struct Channel {
     input: MacInputHandler,
+    overview: Option<crate::h264::OverviewHint>,
     owner: Arc<()>,
     start: Instant,
 }
@@ -40,9 +45,9 @@ pub(super) struct Session {
     // Replacing this token invalidates any sleeping momentum task. Check it
     // under the same lock as the post so cancellation cannot race a late tick.
     coast: Option<Arc<()>>,
-    seen_input: bool,
+    peak_contacts: usize,
     seen_pan: bool,
-    seen_pair: bool,
+    last_mission_control: Option<Instant>,
 }
 
 impl Channel {
@@ -64,9 +69,9 @@ impl RdpeiHandler for Channel {
                 display: self.input.display(&mut inner),
                 gesture: Gesture::default(),
                 coast: None,
-                seen_input: false,
+                peak_contacts: 0,
                 seen_pan: false,
-                seen_pair: false,
+                last_mission_control: None,
             }));
         });
         tracing::info!(contacts = pdu.max_touch_contacts, version = ?pdu.protocol_version, "RDPEI touch channel ready");
@@ -85,10 +90,6 @@ impl RdpeiHandler for Channel {
             inner.resync_modifiers_if_stale();
             let display = self.input.display(&mut inner);
             let mut session = inner.touch.take().expect("owner checked under input lock");
-            if !session.seen_input {
-                tracing::info!("RDPEI received first touch frame");
-                session.seen_input = true;
-            }
             session.coast = None;
             if display != session.display {
                 if session.gesture.cancel() == Action::Release {
@@ -115,9 +116,15 @@ impl RdpeiHandler for Channel {
                 }
                 session.coast = None;
                 let action = session.gesture.frame(frame, display, time);
-                if !session.seen_pair && session.gesture.paired() {
-                    tracing::info!("RDPEI received first pair of contacts");
-                    session.seen_pair = true;
+                // CS_READY gives a ceiling, not the number of fingers the
+                // client actually forwards. No positions, IDs or device guesses.
+                let count = session.gesture.contact_count().min(4);
+                if count > session.peak_contacts {
+                    session.peak_contacts = count;
+                    tracing::info!(
+                        at_least = count,
+                        "RDPEI simultaneous touch contacts observed"
+                    );
                 }
                 match action {
                     Action::None => (),
@@ -140,6 +147,23 @@ impl RdpeiHandler for Channel {
                     }
                     Action::Drag(to) => inner.post_move(to.0, to.1),
                     Action::Release => inner.button(CGMouseButton::Left, false),
+                    Action::MissionControl => {
+                        // Do not toggle twice on a burst of batched input. As
+                        // with the Dock, verify the current panel after a resize.
+                        inner.cached_bounds = None;
+                        if !inner.mods.any_held()
+                            && self.input.display(&mut inner) == display
+                            && session
+                                .last_mission_control
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                        {
+                            session.last_mission_control = Some(Instant::now());
+                            if let Some(overview) = &self.overview {
+                                overview.begin();
+                            }
+                            open_mission_control();
+                        }
+                    }
                     Action::BringWindow => {
                         tracing::info!("RDPEI recognized top tap");
                         if let Some(id) = inner.target_display_id.filter(|_| !inner.mods.any_held())
@@ -154,9 +178,9 @@ impl RdpeiHandler for Channel {
                         }
                     }
                     Action::RevealDock((x, y)) => {
-                        // Only hover on the virtual display. Its edge may have
-                        // moved during a rotation inside the bounds cache TTL.
-                        if inner.target_display_id.is_some() && !inner.mods.any_held() {
+                        // A resize or panel mode change can move the edge
+                        // inside the bounds cache TTL. Recheck before hovering.
+                        if !inner.mods.any_held() {
                             inner.cached_bounds = None;
                             if self.input.display(&mut inner) == display {
                                 inner.post_move(x, y);
@@ -216,9 +240,11 @@ impl Drop for Channel {
 impl MacInputHandler {
     fn display(&self, inner: &mut Inner) -> Display {
         Display {
+            viewport: self.desktop_size.viewport(),
             desktop: self.desktop_size.get(),
             bounds: inner.target_bounds(),
             letterbox: self.desktop_size.letterbox(),
+            mirror: inner.target_display_id.is_none(),
         }
     }
 
@@ -254,6 +280,36 @@ impl MacInputHandler {
                 }
             }
         });
+    }
+}
+
+/// Ask Launch Services to open the system app asynchronously. A synthetic
+/// Control-Up can instead reach the focused app when the shortcut is changed.
+fn open_mission_control() {
+    use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+    use objc2_foundation::{NSError, NSString, NSURL};
+
+    let path = NSString::from_str("/System/Applications/Mission Control.app");
+    let done = block2::RcBlock::new(|_: *mut NSRunningApplication, error: *mut NSError| {
+        if error.is_null() {
+            tracing::info!("RDPEI Mission Control launch accepted");
+        } else {
+            // SAFETY: AppKit supplies the error for the lifetime of this call.
+            let code = unsafe { (*error).code() };
+            tracing::warn!(code, "RDPEI Mission Control launch failed");
+        }
+    });
+    // SAFETY: All arguments live through the asynchronous launch request.
+    // AppKit copies the completion block, which holds no input or session data.
+    unsafe {
+        let config = NSWorkspaceOpenConfiguration::configuration();
+        config.setAddsToRecentItems(false);
+        config.setPromptsUserIfNeeded(false);
+        NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
+            &NSURL::fileURLWithPath(&path),
+            &config,
+            Some(&done),
+        );
     }
 }
 

@@ -1856,6 +1856,23 @@ fn ack_lag_limit(on_udp: bool, udp_limit: u64, tcp_limit: u64, flush: bool) -> u
     }
 }
 
+/// The touch handler can hint at a transition without retaining the graphics
+/// session or waiting for either a capture or an acknowledgment.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub(crate) struct OverviewHint(std::sync::Weak<Mutex<Option<ConnectionContext>>>);
+
+#[cfg(target_os = "macos")]
+impl OverviewHint {
+    pub(crate) fn begin(&self) {
+        let Some(ctx) = self.0.upgrade() else { return };
+        let Ok(guard) = ctx.try_lock() else { return };
+        if let Some(output) = guard.as_ref().and_then(|ctx| ctx.progressive.as_ref()) {
+            output.begin_overview();
+        }
+    }
+}
+
 /// Cloneable factory + frame-submit handle. One clone is boxed into
 /// `RdpServer::builder().with_gfx_factory(...)`; another lives on the capture
 /// side as the `submit_bgra` entry point.
@@ -2123,6 +2140,11 @@ struct FrameTiles<'a> {
 }
 
 impl Gfx {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn overview_hint(&self) -> OverviewHint {
+        OverviewHint(Arc::downgrade(&self.ctx))
+    }
+
     /// --multi-monitor: share the connection's adopted monitor layout.
     pub fn with_session_layout(mut self, layout: crate::multi_monitor::SessionLayout) -> Self {
         self.session_layout = layout;
@@ -4877,6 +4899,21 @@ impl Gfx {
             .unwrap()
             .as_ref()
             .map(|c| Arc::as_ptr(&c.server_handle) as usize)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frames_in_flight(&self) -> u32 {
+        // The ACK callback takes the pipeline lock before the context lock.
+        let server = self
+            .ctx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .server_handle
+            .clone();
+        let count = server.lock().unwrap().frames_in_flight();
+        count
     }
 }
 

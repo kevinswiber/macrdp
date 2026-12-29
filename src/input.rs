@@ -125,10 +125,14 @@ impl MacInputHandler {
     pub fn touch_factory(
         &self,
         enabled: bool,
+        #[cfg(target_os = "macos")] gfx: Option<&crate::h264::Gfx>,
     ) -> Option<Box<dyn ironrdp_server::RdpeiServerFactory>> {
         #[cfg(target_os = "macos")]
         if enabled {
-            return Some(Box::new(macos::direct_touch::Factory(self.clone())));
+            return Some(Box::new(macos::direct_touch::Factory {
+                input: self.clone(),
+                overview: gfx.map(crate::h264::Gfx::overview_hint),
+            }));
         }
         None
     }
@@ -177,7 +181,13 @@ impl RdpServerInputHandler for MacInputHandler {
             let (width, height) = self.desktop_size.get();
             let letterbox = self.desktop_size.letterbox();
             objc2::rc::autoreleasepool(|_| {
-                lock_inner(&self.inner).mouse(event, width, height, letterbox);
+                lock_inner(&self.inner).mouse(
+                    event,
+                    width,
+                    height,
+                    letterbox,
+                    self.desktop_size.viewport(),
+                );
             });
         }
         #[cfg(not(target_os = "macos"))]
@@ -185,18 +195,6 @@ impl RdpServerInputHandler for MacInputHandler {
     }
 }
 
-/// Map an RDP client coordinate (`x`,`y` in a `dw`×`dh` client frame) to a point
-/// *offset* within the target Mac display (`sw`×`sh` points; caller adds the
-/// display origin).
-///
-/// - `letterbox = false` (stretch/fill): the whole client frame maps linearly
-///   onto the whole Mac screen.
-/// - `letterbox = true`: the Mac occupies a centered, aspect-preserved sub-rect
-///   of the client frame (matching capture's `preserves_aspect_ratio`), so we map
-///   into that sub-rect; coords landing in the black bars clamp to the nearest
-///   screen edge rather than off-screen.
-///
-/// Pure (no platform deps) so it's unit-tested on every target.
 /// --multi-monitor: desktop point `(x, y)` on monitor `(mx, my, mw, mh)`
 /// (desktop pixels), mapped onto that monitor's display at global bounds
 /// `(ox, oy, w, h)` (points). A point off the monitor (in a gap) is clamped to
@@ -215,6 +213,30 @@ fn map_onto_monitor(
     (ox + local(x, mx, mw) * sx, oy + local(y, my, mh) * sy)
 }
 
+/// Centered picture in client pixels. Touch ignores the surrounding bars;
+/// mouse positioning can still clamp to the nearest edge.
+fn fitted_picture(dw: f64, dh: f64, sw: f64, sh: f64) -> (f64, f64, f64, f64) {
+    let aspect = sw.max(1.) / sh.max(1.);
+    let (cw, ch) = if dw / dh > aspect {
+        (dh * aspect, dh)
+    } else {
+        (dw, dw / aspect)
+    };
+    ((dw - cw) / 2., (dh - ch) / 2., cw, ch)
+}
+
+/// Map an RDP client coordinate (`x`,`y` in a `dw`×`dh` client frame) to a point
+/// *offset* within the target Mac display (`sw`×`sh` points; caller adds the
+/// display origin).
+///
+/// - `letterbox = false` (stretch/fill): the whole client frame maps linearly
+///   onto the whole Mac screen.
+/// - `letterbox = true`: the Mac occupies a centered, aspect-preserved sub-rect
+///   of the client frame (matching capture's `preserves_aspect_ratio`), so we map
+///   into that sub-rect; coords landing in the black bars clamp to the nearest
+///   screen edge rather than off-screen.
+///
+/// Pure (no platform deps) so it's unit-tested on every target.
 fn map_client_to_display(
     x: u16,
     y: u16,
@@ -227,15 +249,7 @@ fn map_client_to_display(
     let dwf = f64::from(dw.max(1));
     let dhf = f64::from(dh.max(1));
     let (mx, my) = if letterbox {
-        let mac_aspect = sw / sh.max(1.0);
-        let out_aspect = dwf / dhf;
-        let (cw, ch) = if out_aspect > mac_aspect {
-            (dhf * mac_aspect, dhf) // pillarbox: bars left/right
-        } else {
-            (dwf, dwf / mac_aspect) // letterbox: bars top/bottom
-        };
-        let off_x = (dwf - cw) / 2.0;
-        let off_y = (dhf - ch) / 2.0;
+        let (off_x, off_y, cw, ch) = fitted_picture(dwf, dhf, sw, sh);
         let fx = ((f64::from(x) - off_x) / cw).clamp(0.0, 1.0);
         let fy = ((f64::from(y) - off_y) / ch).clamp(0.0, 1.0);
         (fx * sw, fy * sh)
@@ -283,14 +297,7 @@ pub(crate) fn map_display_to_client(
     let sw = sw.max(1.0);
     let sh = sh.max(1.0);
     let (x, y) = if letterbox {
-        let mac_aspect = sw / sh;
-        let (cw, ch) = if dwf / dhf > mac_aspect {
-            (dhf * mac_aspect, dhf)
-        } else {
-            (dwf, dwf / mac_aspect)
-        };
-        let off_x = (dwf - cw) / 2.0;
-        let off_y = (dhf - ch) / 2.0;
+        let (off_x, off_y, cw, ch) = fitted_picture(dwf, dhf, sw, sh);
         (mx / sw * cw + off_x, my / sh * ch + off_y)
     } else {
         (mx * dwf / sw, my * dhf / sh)
@@ -2658,12 +2665,49 @@ mod macos {
             desktop_w: u16,
             desktop_h: u16,
             letterbox: bool,
+            viewport: Option<crate::adaptive_mirror::Viewport>,
         ) {
             mark_input_activity();
             self.resync_modifiers_if_stale();
             self.cancel_touch();
             if self.awaiting_display() {
                 return;
+            }
+            if let Some(view) = viewport {
+                // An inset is outside the desktop, not a click on its nearest
+                // edge. Still release a held button at the last valid point.
+                match event {
+                    MouseEvent::Move { x, y } => {
+                        if let Some((x, y)) = view.local(x, y) {
+                            self.post_move(f64::from(x) / 2., f64::from(y) / 2.);
+                        }
+                        return;
+                    }
+                    MouseEvent::Button {
+                        x,
+                        y,
+                        button,
+                        pressed,
+                    } => {
+                        let held = match button {
+                            MouseButton::Left => self.left_down,
+                            MouseButton::Right => self.right_down,
+                            MouseButton::Middle => self.middle_down,
+                            _ => false,
+                        };
+                        if !pressed && !held {
+                            return;
+                        }
+                        if let Some((x, y)) = view.local(x, y) {
+                            self.post_move(f64::from(x) / 2., f64::from(y) / 2.);
+                        } else if pressed {
+                            return;
+                        }
+                        self.mouse_button(button, pressed);
+                        return;
+                    }
+                    _ => {}
+                }
             }
             match event {
                 MouseEvent::Move { x, y } => self.move_to(x, y, desktop_w, desktop_h, letterbox),
