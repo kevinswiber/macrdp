@@ -132,9 +132,9 @@ Useful CLI flags (see `src/main.rs::Args` for the full set):
                           #   to scroll, tap to click, hold then move to drag.
                           #   With --virtual-display, a two-finger tap near
                           #   the bottom moves the pointer to the Dock edge.
-                          #   On a secondary virtual display, tap with two
-                          #   fingers near the top to bring the focused window
-                          #   onto that display without resizing it.
+                          #   Near the top, a two-finger tap brings the
+                          #   focused window onto a secondary virtual screen
+                          #   or a primary with --no-gather-on-connect.
                           #   Off by default. DIRECT_TOUCH=1. Incompatible with
                           #   --multi-monitor. See docs/features.md for gestures.
 --reverse-scroll          # Reverse the mouse-wheel direction (both axes) for the
@@ -261,6 +261,13 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   --restore-windows-on-disconnect, --make-primary,
                           #   multi-monitor and primary blanking options.
                           #   Config key SESSION_VIRTUAL_DISPLAY=1.
+--no-gather-on-connect    # Skip the automatic gather. Try to keep existing
+                          #   windows on the Mac when the remote display
+                          #   becomes primary. With --direct-touch, bring
+                          #   one focused window over at a time. Requires
+                          #   --virtual-display, --session-virtual-display
+                          #   and --main-display-while-connected.
+                          #   Config key NO_GATHER_ON_CONNECT=1.
 --main-display-while-connected  # While a client is connected, the session's primary
                           #   display is the Mac's main display: the Dock, the menu
                           #   bar and new windows appear remotely, and the Mac's own

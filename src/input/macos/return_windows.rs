@@ -1,6 +1,7 @@
 //! Return windows and release a session virtual display on a real disconnect.
 //! A display resize replaces the update stream, but does not end the connection.
 use super::focused_window::{attribute, flag, pair, AXUIElementGetTypeID};
+use super::selective::{Returned, Selection};
 use super::{
     ax_string_attr, list_all_pids, AXUIElementCreateApplication, AXUIElementGetPid,
     AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, AXValueCreate, AX_ERROR_SUCCESS,
@@ -33,19 +34,29 @@ pub(crate) fn install(
     display: Arc<Mutex<VirtualDisplay>>,
     home: u32,
     tracker: SessionTracker,
+    selective: Option<&crate::input::MacInputHandler>,
 ) {
+    let selection = selective.map(|handler| {
+        let selection = Arc::new(Selection::new(home, display.clone()));
+        crate::input::lock_inner(&handler.inner).selection = Some(selection.clone());
+        selection
+    });
     let activity = Arc::new(ConnectionActivity::default());
     let (change, rx) = watch::channel(None);
     hooks.push(Box::new(ActivityHook(activity.clone())));
     hooks.push(Box::new(ReturnHook {
+        selection: selection.clone(),
         active: false,
         change,
         activity: activity.clone(),
     }));
-    tokio::spawn(watch_disconnect(rx, activity, display, home, tracker));
+    tokio::spawn(watch_disconnect(
+        rx, activity, display, home, tracker, selection,
+    ));
 }
 
 struct ReturnHook {
+    selection: Option<Arc<Selection>>,
     active: bool,
     change: watch::Sender<Option<u64>>,
     activity: Arc<ConnectionActivity>,
@@ -57,6 +68,9 @@ impl ConnectionHandler for ReturnHook {
         // is already waiting for an application to respond to Accessibility.
         self.active = true;
         self.change.send_replace(None);
+        if let Some(s) = &self.selection {
+            s.connection(Some(Instant::now()));
+        }
     }
 
     fn on_disconnected(
@@ -67,6 +81,9 @@ impl ConnectionHandler for ReturnHook {
     ) -> PostConnectionAction {
         // Failed handshakes can report a disconnect too.
         if std::mem::take(&mut self.active) {
+            if let Some(s) = &self.selection {
+                s.connection(None);
+            }
             self.change.send_replace(Some(self.activity.now_ms()));
         }
         PostConnectionAction::Continue
@@ -79,6 +96,7 @@ async fn watch_disconnect(
     display: Arc<Mutex<VirtualDisplay>>,
     home: u32,
     tracker: SessionTracker,
+    selection: Option<Arc<Selection>>,
 ) {
     while rx.changed().await.is_ok() {
         let Some(left) = *rx.borrow_and_update() else {
@@ -101,6 +119,7 @@ async fn watch_disconnect(
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
+            let selection = selection.clone();
             let display = display.clone();
             let ticket = rx.clone();
             let recent = activity.clone();
@@ -118,14 +137,19 @@ async fn watch_disconnect(
                     // A slow or unresponsive app must not keep a screen
                     // attached indefinitely. Each AX call also has a timeout.
                     let start = Instant::now();
-                    let count = vd.attached_id().map_or(0, |remote| {
-                        let can_move = || {
-                            start.elapsed() < Duration::from_secs(4)
-                                && current()
-                                && vd.attached_id() == Some(remote)
-                        };
-                        return_windows(remote, home, &can_move, list_all_pids())
-                    });
+                    let (count, returned) =
+                        vd.attached_id().map_or_else(Default::default, |remote| {
+                            let can_move = || {
+                                start.elapsed() < Duration::from_secs(4)
+                                    && current()
+                                    && vd.attached_id() == Some(remote)
+                            };
+                            let mut pids = list_all_pids();
+                            if let Some(s) = &selection {
+                                s.prioritize(&mut pids);
+                            }
+                            return_windows(remote, home, &can_move, pids, selection.as_deref())
+                        });
                     if count != 0 {
                         // Give applications a turn to process their new frames
                         // before WindowServer records the disappearing layout.
@@ -135,7 +159,26 @@ async fn watch_disconnect(
                         return false;
                     }
                     tracing::info!(count, "session display: window position requests accepted");
+                    // In selective mode the session owns the entire layout
+                    // transition. Return windows while the old coordinate
+                    // system still tells us which ones are on the remote screen.
+                    if let Some(s) = &selection {
+                        if vd
+                            .attached_id()
+                            .is_some_and(|id| CGDisplay::new(id).is_main())
+                        {
+                            crate::main_display::restore();
+                        }
+                        if !current() {
+                            return false;
+                        }
+                        s.clear();
+                    }
                     vd.park();
+                    drop(vd);
+                    // The final WindowServer relayout can undo a successful
+                    // AX write. Never rescan unrelated windows after release.
+                    returned.finish(home, &current);
                     true
                 })
             });
@@ -154,25 +197,29 @@ async fn watch_disconnect(
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Screens {
+pub(super) struct Screens {
     source: CGRect,
-    destination: CGRect,
+    pub(super) destination: CGRect,
+}
+
+pub(super) fn same_rect(a: CGRect, b: CGRect) -> bool {
+    let rect = |r: CGRect| (r.origin.x, r.origin.y, r.size.width, r.size.height);
+    rect(a) == rect(b)
 }
 
 impl Screens {
-    fn matches(self, other: Self) -> bool {
-        let rect = |r: CGRect| (r.origin.x, r.origin.y, r.size.width, r.size.height);
-        rect(self.source) == rect(other.source) && rect(self.destination) == rect(other.destination)
+    pub(super) fn matches(self, other: Self) -> bool {
+        same_rect(self.source, other.source) && same_rect(self.destination, other.destination)
     }
 
-    fn read(remote: u32, home: u32) -> Option<Self> {
+    pub(super) fn read(remote: u32, home: u32, remote_main: bool) -> Option<Self> {
         let source = CGDisplay::new(remote);
         let destination = CGDisplay::new(home);
         if !source.is_active()
-            || source.is_main()
+            || source.is_main() != remote_main
             || source.is_in_mirror_set()
             || !destination.is_active()
-            || !destination.is_main()
+            || destination.is_main() == remote_main
             || destination.is_in_mirror_set()
             || crate::virtual_display::screen_is_locked() != Some(false)
         {
@@ -184,7 +231,7 @@ impl Screens {
         })
     }
 
-    fn position(self, (x, y, w, h): (f64, f64, f64, f64)) -> Option<CGPoint> {
+    pub(super) fn position(self, (x, y, w, h): (f64, f64, f64, f64)) -> Option<CGPoint> {
         let src = self.source;
         let dst = self.destination;
         if ![
@@ -271,11 +318,62 @@ fn return_windows(
     home: u32,
     current: &impl Fn() -> bool,
     pids: impl IntoIterator<Item = libc::pid_t>,
-) -> usize {
-    let Some(screens) = Screens::read(remote, home) else {
-        return 0;
+    selection: Option<&Selection>,
+) -> (usize, Returned) {
+    let Some(screens) = Screens::read(remote, home, selection.is_some()) else {
+        return Default::default();
     };
+    let mut returned = Returned::default();
     let mut count = 0;
+    visit_windows(pids, current, |pid, win, frame| {
+        // SAFETY: visit_windows keeps the window alive through this call.
+        unsafe {
+            let Some(point) = screens.position(frame) else {
+                return;
+            };
+            // Membership above wins over history: if the user already
+            // moved it back we must not overwrite their local placement.
+            let saved = selection.and_then(|s| s.lookup(pid, win));
+            let point = saved.map_or(point, |origin| origin.restore(screens.destination, frame));
+            if move_window(win, pid, frame, point, || {
+                Screens::read(remote, home, selection.is_some())
+                    .is_some_and(|live| live.matches(screens))
+                    && current()
+            })
+            .is_some()
+            {
+                count += 1;
+                if let Some(origin) = saved {
+                    returned.record(pid, win, origin);
+                }
+            }
+        }
+    });
+    (count, returned)
+}
+
+pub(super) fn eligible_app(pid: libc::pid_t) -> bool {
+    // SAFETY: read process metadata from the retained running application.
+    // Missing or terminated processes are ineligible.
+    unsafe {
+        NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_some_and(|app| {
+            app.activationPolicy() == NSApplicationActivationPolicy::Regular
+                && !app.isHidden()
+                && !app.isTerminated()
+                && app
+                    .bundleIdentifier()
+                    .is_some_and(|s| !excluded(&s.to_string()))
+        })
+    }
+}
+
+// Borrow each AX element only for the callback. All callers revalidate
+// identity and geometry before writing a position.
+pub(super) fn visit_windows(
+    pids: impl IntoIterator<Item = libc::pid_t>,
+    current: &impl Fn() -> bool,
+    mut visit: impl FnMut(libc::pid_t, *mut c_void, (f64, f64, f64, f64)),
+) {
     for pid in pids {
         if !current() {
             break;
@@ -283,17 +381,7 @@ fn return_windows(
         // SAFETY: only read metadata for live apps. All the AX objects stay
         // on this thread and each window is borrowed from the retained array.
         unsafe {
-            let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-            else {
-                continue;
-            };
-            if app.activationPolicy() != NSApplicationActivationPolicy::Regular
-                || app.isHidden()
-                || app.isTerminated()
-                || app
-                    .bundleIdentifier()
-                    .is_none_or(|s| excluded(&s.to_string()))
-            {
+            if !eligible_app(pid) {
                 continue;
             }
             let raw = AXUIElementCreateApplication(pid);
@@ -308,7 +396,7 @@ fn return_windows(
             };
             for value in windows.iter() {
                 if !current() {
-                    return count;
+                    return;
                 }
                 let raw = *value;
                 if raw.is_null() {
@@ -321,24 +409,13 @@ fn return_windows(
                 let win = raw.cast_mut();
                 AXUIElementSetMessagingTimeout(win, 0.25);
                 let Some(frame) = frame(win) else { continue };
-                let Some(point) = screens.position(frame) else {
-                    continue;
-                };
-                if move_window(win, pid, frame, point, || {
-                    Screens::read(remote, home).is_some_and(|live| live.matches(screens))
-                        && current()
-                })
-                .is_some()
-                {
-                    count += 1;
-                }
+                visit(pid, win, frame);
             }
         }
     }
-    count
 }
 
-unsafe fn frame(win: *mut c_void) -> Option<(f64, f64, f64, f64)> {
+pub(super) unsafe fn frame(win: *mut c_void) -> Option<(f64, f64, f64, f64)> {
     let (x, y) = pair(win, "AXPosition", 1)?;
     let (w, h) = pair(win, "AXSize", 2)?;
     Some((x, y, w, h))
@@ -353,7 +430,7 @@ extern "C" {
     ) -> i32;
 }
 
-unsafe fn move_window(
+pub(super) unsafe fn move_window(
     win: *mut c_void,
     pid: libc::pid_t,
     original: (f64, f64, f64, f64),
@@ -430,6 +507,7 @@ mod tests {
     fn only_a_served_session_arms_cleanup_and_reconnect_cancels_it() {
         let (change, mut rx) = watch::channel(None);
         let mut hook = ReturnHook {
+            selection: None,
             active: false,
             change,
             activity: Arc::default(),

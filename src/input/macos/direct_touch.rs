@@ -144,7 +144,11 @@ impl RdpeiHandler for Channel {
                         tracing::info!("RDPEI recognized top tap");
                         if let Some(id) = inner.target_display_id.filter(|_| !inner.mods.any_held())
                         {
-                            super::focused_window::request(id, display.bounds);
+                            super::focused_window::request(
+                                id,
+                                display.bounds,
+                                inner.selection.clone(),
+                            );
                         } else {
                             tracing::info!("RDPEI skipped window move without a virtual display or with a modifier held");
                         }

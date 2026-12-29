@@ -1286,12 +1286,15 @@ mod keystate;
 pub(crate) use macos::gather_windows_onto_display;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::return_windows::install as install_window_return;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::selective::LocalPlacement;
 
 #[cfg(target_os = "macos")]
 mod macos {
     pub(super) mod direct_touch;
     mod focused_window;
     pub(super) mod return_windows;
+    pub(super) mod selective;
     use std::collections::HashSet;
     use std::process::Command;
     use std::time::{Duration, Instant};
@@ -1592,6 +1595,7 @@ mod macos {
         click_right: Option<ClickState>,
         click_middle: Option<ClickState>,
         pub(super) pixel_scroll: bool,
+        selection: Option<std::sync::Arc<selective::Selection>>,
         touch: Option<Box<direct_touch::Session>>,
         // Running remainder of raw wheel units not yet converted to a whole
         // line or pixel, carried across calls. See `scroll()` — without this, a
@@ -1730,6 +1734,7 @@ mod macos {
                 click_right: None,
                 click_middle: None,
                 pixel_scroll: false,
+                selection: None,
                 touch: None,
                 scroll_v_accum: 0,
                 scroll_h_accum: 0,
@@ -4074,7 +4079,7 @@ mod macos {
     /// serves RDP (`main` polls the whole server with `block_on`), so a busy or
     /// hung app held up every session and every new connection for as long as
     /// its AX calls took (up to 1 s each since #401, and Cmd+` makes several).
-    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[derive(Clone, Debug)]
     enum AxAction {
         BringWindow(focused_window::Request),
         /// Cmd+` / Cmd+Shift+` (or Option with `--alt-backtick-switch`).
@@ -4162,7 +4167,7 @@ mod macos {
         };
         let (done, finished) = std::sync::mpsc::sync_channel(1);
         let item = QueuedAxAction {
-            action,
+            action: action.clone(),
             queued: std::time::Instant::now(),
             done,
         };

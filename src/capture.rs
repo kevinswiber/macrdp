@@ -703,6 +703,9 @@ pub struct CaptureDisplay {
     /// --main-display-while-connected: the session's primary display is the
     /// main display while connected (src/main_display.rs).
     pub main_display_while_connected: bool,
+    /// Snapshot the local screen only on a fresh Selective attachment.
+    #[cfg(target_os = "macos")]
+    pub preserve_windows_on: Option<u32>,
     pub extra_displays: Option<Arc<std::sync::Mutex<crate::multi_monitor::ExtraDisplays>>>,
     /// --multi-monitor: the monitors and displays being served, for input.
     pub active_monitors: crate::multi_monitor::ActiveMonitors,
@@ -1863,6 +1866,24 @@ impl CaptureDisplay {
         })
         .await
         .ok();
+        // A display change can carry local windows to the new primary.
+        // Never capture again on rotation or a reconnect during grace.
+        #[cfg(target_os = "macos")]
+        let placement = match (self.preserve_windows_on, &self.virtual_display) {
+            (Some(home), Some(vd))
+                if vd
+                    .lock()
+                    .expect("virtual display mutex poisoned")
+                    .display_id()
+                    == crate::virtual_display::SESSION_ID =>
+            {
+                tokio::task::spawn_blocking(move || crate::input::LocalPlacement::capture(home))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            _ => None,
+        };
         // Only an authenticated session that passed the permission check
         // can attach a display. Propagate failure before choosing an SCK source.
         #[cfg(target_os = "macos")]
@@ -1884,6 +1905,20 @@ impl CaptureDisplay {
         // mutex guard never lives across an await point (Send bound on the
         // returned future).
         let (width, height) = self.sync_virtual_display();
+        #[cfg(target_os = "macos")]
+        if let (Some(placement), Some(vd)) = (placement, self.virtual_display.clone()) {
+            // Give WindowServer a turn to publish the new frames. Serialize
+            // the correction with display changes, before starting capture.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::task::spawn_blocking(move || {
+                let vd = vd.lock().expect("virtual display mutex poisoned");
+                if let Some(remote) = vd.attached_id() {
+                    placement.put_back(remote);
+                }
+            })
+            .await
+            .ok();
+        }
         self.build_updates(
             width,
             height,
@@ -4372,6 +4407,8 @@ mod tests {
             session_layout: Arc::default(),
             last_size_path: None,
             main_display_while_connected: false,
+            #[cfg(target_os = "macos")]
+            preserve_windows_on: None,
             extra_displays: None,
             active_monitors: Arc::default(),
             pointer_ui_scale: Arc::new(AtomicU32::new(1)),

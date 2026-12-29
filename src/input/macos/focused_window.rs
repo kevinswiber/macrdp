@@ -1,10 +1,11 @@
-//! An explicit top-edge tap brings just the focused window to an extended
+//! An explicit top-edge tap brings just the focused window to the remote
 //! desktop. Never fall back to an app's main window or walk its other windows.
 use super::{
     ax_copy_attr, ax_focused_application_pid, ax_string_attr, queue_ax_action,
     AXUIElementCreateApplication, AXUIElementGetPid, AXUIElementSetAttributeValue, AXValueCreate,
     AXValueGetValue, AxAction, AX_ACTION_WAIT, AX_ERROR_SUCCESS,
 };
+use super::{return_windows, selective::Selection};
 use core_foundation::{
     base::{CFType, CFTypeID, TCFType},
     boolean::CFBoolean,
@@ -12,7 +13,11 @@ use core_foundation::{
 };
 use core_graphics::{display::CGDisplay, geometry::CGPoint};
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
-use std::{ffi::c_void, time::Instant};
+use std::sync::Arc;
+use std::{
+    ffi::c_void,
+    time::{Duration, Instant},
+};
 
 type Rect = (f64, f64, f64, f64);
 
@@ -22,12 +27,19 @@ extern "C" {
     fn AXValueGetTypeID() -> CFTypeID;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone)]
 pub(super) struct Request {
+    selection: Option<Arc<Selection>>,
     display: u32,
     bounds: Rect,
     pid: libc::pid_t,
     started: Instant,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("focused window")
+    }
 }
 
 // NSWorkspace.frontmostApplication can stay pinned to the first app for
@@ -65,14 +77,15 @@ fn front_pid() -> Option<libc::pid_t> {
     }
 }
 
-pub(super) fn request(id: u32, bounds: Rect) {
+pub(super) fn request(id: u32, bounds: Rect, selection: Option<Arc<Selection>>) {
     let display = crate::virtual_display::current_id(id);
-    if CGDisplay::new(display).is_main() {
-        tracing::info!("RDPEI skipped window move on primary display");
+    if CGDisplay::new(display).is_main() != selection.is_some() {
+        tracing::info!("RDPEI skipped window move on unexpected display");
         return;
     }
     if let Some(pid) = front_pid() {
         queue_ax_action(AxAction::BringWindow(Request {
+            selection,
             display,
             bounds,
             pid,
@@ -165,16 +178,37 @@ unsafe fn focused_window(app: *mut c_void, pid: libc::pid_t) -> Option<CFType> {
     Some(window)
 }
 
+// Keep the input thread wait and the maximum queue delay unchanged.
+// On a newly promoted primary the two AX focus checks and the additional
+// geometry checks took 251 ms even when the same window stayed focused.
+const SELECTIVE_WRITE_DEADLINE: Duration = Duration::from_millis(400);
+
+fn timely(elapsed: Duration, selective_write: bool) -> bool {
+    elapsed
+        < if selective_write {
+            SELECTIVE_WRITE_DEADLINE
+        } else {
+            AX_ACTION_WAIT
+        }
+}
+
 impl Request {
-    fn current(self) -> bool {
+    fn current(&self, final_check: bool) -> bool {
         let screen = CGDisplay::new(self.display);
         let b = screen.bounds();
         screen.is_active()
-            && !screen.is_main()
+            && screen.is_main() == self.selection.is_some()
+            && self
+                .selection
+                .as_ref()
+                .is_none_or(|s| s.current(self.display, self.started))
             && !screen.is_in_mirror_set()
             && self.bounds == (b.origin.x, b.origin.y, b.size.width, b.size.height)
             && front_pid() == Some(self.pid)
-            && self.started.elapsed() < AX_ACTION_WAIT
+            && timely(
+                self.started.elapsed(),
+                final_check && self.selection.is_some(),
+            )
     }
 
     pub(super) fn run(self) {
@@ -185,7 +219,7 @@ impl Request {
     }
 
     fn try_move(self) -> Option<&'static str> {
-        if !self.current() {
+        if !self.current(false) {
             return Some("stale request");
         }
         // SAFETY: retain the app and window for the entire operation. AX
@@ -219,6 +253,34 @@ impl Request {
             let Some(point) = landing((x, y, w, h), self.bounds) else {
                 return Some("already on display or invalid geometry");
             };
+            if let Some(selection) = &self.selection {
+                if !return_windows::eligible_app(pid) {
+                    return Some("excluded application");
+                }
+                let frame = (x, y, w, h);
+                let Some(origin) = selection.origin(frame) else {
+                    return Some("window outside local display");
+                };
+                // Reject an oversized window whose center would never enter
+                // the remote display: disconnect cleanup uses that center.
+                if point.x + w / 2. >= self.bounds.0 + self.bounds.2
+                    || point.y + h / 2. >= self.bounds.1 + self.bounds.3
+                {
+                    return Some("window too large for remote display");
+                }
+                super::AXUIElementSetMessagingTimeout(win, 0.15);
+                let moved = return_windows::move_window(win, pid, frame, point, || {
+                    focused_window(application, pid).as_ref() == Some(&window)
+                        && selection.origin(frame) == Some(origin)
+                        && return_windows::frame(win) == Some(frame)
+                        && self.current(true)
+                });
+                if moved.is_some() {
+                    selection.remember(pid, win, origin);
+                    return Some("position accepted");
+                }
+                return Some("position rejected or stale");
+            }
             let value = AXValueCreate(1, (&point as *const CGPoint).cast());
             if value.is_null() {
                 return Some("position unavailable");
@@ -226,7 +288,7 @@ impl Request {
             let position = CFType::wrap_under_create_rule(value);
             // Focus can change while an app services AX calls. Refuse stale
             // work before the sole write, including after a display resize.
-            if focused_window(application, pid).as_ref() != Some(&window) || !self.current() {
+            if focused_window(application, pid).as_ref() != Some(&window) || !self.current(true) {
                 return Some("focus or display changed");
             }
             let key = CFString::from_static_string("AXPosition");
@@ -245,6 +307,15 @@ impl Request {
 mod tests {
     use super::*;
     const REMOTE: Rect = (1512., 0., 1194., 790.);
+
+    #[test]
+    fn extra_time_only_for_an_in_progress_selective_write() {
+        assert!(timely(Duration::ZERO, false));
+        assert!(!timely(AX_ACTION_WAIT, false));
+        assert!(!timely(Duration::from_millis(251), false));
+        assert!(timely(Duration::from_millis(251), true));
+        assert!(!timely(SELECTIVE_WRITE_DEADLINE, true));
+    }
 
     #[test]
     fn centers_one_window_and_skips_a_window_already_there() {

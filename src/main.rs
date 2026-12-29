@@ -478,6 +478,11 @@ struct Args {
     #[arg(long)]
     main_display_while_connected: bool,
 
+    /// Make the session display primary without gathering existing windows.
+    /// Direct Touch can bring over one focused window from the Mac at a time.
+    #[arg(long, requires_all = ["main_display_while_connected", "session_virtual_display"])]
+    no_gather_on_connect: bool,
+
     /// Lock the local macOS session when the last RDP client genuinely
     /// disconnects (opt-in; only meaningful with --detach-primary/
     /// --capture-primary/--shield-primary). Fires via `open
@@ -2996,6 +3001,9 @@ fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
     if on("RESTORE_WINDOWS_ON_DISCONNECT", false) {
         argv.push("--restore-windows-on-disconnect".into());
     }
+    if on("NO_GATHER_ON_CONNECT", false) {
+        argv.push("--no-gather-on-connect".into());
+    }
     if on("MAIN_DISPLAY_WHILE_CONNECTED", false) {
         argv.push("--main-display-while-connected".into());
     }
@@ -3456,6 +3464,7 @@ const CONFIG_KEYS: &[&str] = &[
     "MULTI_MONITOR",
     "MULTI_MONITOR_MAX",
     "NETWORK_AUTODETECT",
+    "NO_GATHER_ON_CONNECT",
     "NO_REMAP_APPS",
     "PASSWORD_FILE",
     "PIXEL_SCROLL",
@@ -4288,6 +4297,11 @@ async fn async_main() -> Result<()> {
             auto_unlock,
             None,
         );
+    } else if args.no_gather_on_connect {
+        // Capture still promotes the virtual display. The disconnect hook
+        // must return borrowed windows before restoring the physical layout.
+        // The usual watcher would gather everything and demote too early.
+        info!("session display: automatic window gathering disabled");
     } else if args.virtual_display
         && (args.restore_windows_on_disconnect || args.main_display_while_connected)
     {
@@ -4741,6 +4755,8 @@ async fn async_main() -> Result<()> {
             ))
         }),
         main_display_while_connected: args.main_display_while_connected,
+        #[cfg(target_os = "macos")]
+        preserve_windows_on: args.no_gather_on_connect.then_some(physical_main_id),
         pointer_ui_scale: Arc::new(std::sync::atomic::AtomicU32::new(vd_hidpi.ui_scale())),
         // Shared so a live re-mode can re-assert the gamma blanking (a re-mode
         // resets gamma → the panel un-blanks). Only for --capture-primary.
@@ -4915,6 +4931,7 @@ async fn async_main() -> Result<()> {
             virtual_display.clone().expect("requires a virtual display"),
             physical_main_id,
             session_tracker.clone(),
+            args.no_gather_on_connect.then_some(&input_handler),
         );
     }
     hooks.push(Box::new(conn_hooks::AdoptResetHook(suppress_next_adopt)));
@@ -5581,6 +5598,25 @@ mod config_tests {
             assert_eq!(args.session_virtual_display, enabled);
             assert!(!args.restore_windows_on_disconnect && !args.main_display_while_connected);
         }
+    }
+
+    #[test]
+    fn selective_desktop_requires_a_session_scoped_primary() {
+        use clap::Parser;
+        let flag = "--no-gather-on-connect";
+        let session = "--session-virtual-display";
+        let primary = "--main-display-while-connected";
+        for missing in [session, primary] {
+            assert!(Args::try_parse_from(["macrdp", "--virtual-display", missing, flag]).is_err());
+        }
+        let base = ["macrdp", "--virtual-display", session, primary];
+        assert!(!Args::try_parse_from(base).unwrap().no_gather_on_connect);
+        let args = Args::try_parse_from(base.into_iter().chain([flag])).unwrap();
+        assert!(args.no_gather_on_connect && args.main_display_while_connected);
+        let p = write_temp("selective", "VIRTUAL_DISPLAY=1\nSESSION_VIRTUAL_DISPLAY=1\nMAIN_DISPLAY_WHILE_CONNECTED=1\nNO_GATHER_ON_CONNECT=1\n");
+        let configured = args_from_config(&p).unwrap();
+        fs::remove_file(&p).ok();
+        assert!(configured.no_gather_on_connect && !configured.restore_windows_on_disconnect);
     }
 
     #[test]
