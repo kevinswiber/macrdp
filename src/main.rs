@@ -993,6 +993,11 @@ struct Args {
     #[arg(long)]
     pixel_scroll: bool,
 
+    /// Open Mission Control on remote Control+Up instead of forwarding
+    /// the shortcut to the focused Mac app. Off by default.
+    #[arg(long)]
+    ctrl_up_mission_control: bool,
+
     /// Offer RDPEI touch gestures on a single Mac display. Swipe to scroll,
     /// tap to click, or hold before dragging. Off by default.
     #[arg(long, conflicts_with = "multi_monitor")]
@@ -3047,6 +3052,9 @@ fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
     if on("PIXEL_SCROLL", false) {
         argv.push("--pixel-scroll".into());
     }
+    if on("CTRL_UP_MISSION_CONTROL", false) {
+        argv.push("--ctrl-up-mission-control".into());
+    }
     if on("DIRECT_TOUCH", false) {
         argv.push("--direct-touch".into());
     }
@@ -3430,6 +3438,7 @@ const CONFIG_KEYS: &[&str] = &[
     "CAPTURE_NV12",
     "CAPTURE_PRIMARY",
     "CONN_GUARD",
+    "CTRL_UP_MISSION_CONTROL",
     "CURSOR_SCALE",
     "DETACH_RESTART_ON_STUCK",
     "DIRECT_TOUCH",
@@ -4801,16 +4810,22 @@ async fn async_main() -> Result<()> {
         Some(keyboard_layout_klid.clone()),
     )?
     .with_active_monitors(active_monitors.clone())
-    .with_pixel_scroll(args.pixel_scroll);
+    .with_pixel_scroll(args.pixel_scroll)
+    .with_ctrl_up_mission_control(
+        args.ctrl_up_mission_control,
+        #[cfg(target_os = "macos")]
+        gfx.as_ref(),
+    );
     let rdpei_factory = input_handler.touch_factory(
         args.direct_touch,
         #[cfg(target_os = "macos")]
         gfx.as_ref(),
     );
-    if args.pixel_scroll || rdpei_factory.is_some() {
+    if args.pixel_scroll || rdpei_factory.is_some() || args.ctrl_up_mission_control {
         info!(
             pixel_scroll = args.pixel_scroll,
             direct_touch = rdpei_factory.is_some(),
+            ctrl_up_mission_control = args.ctrl_up_mission_control,
             "remote input options"
         );
     }
@@ -5569,6 +5584,20 @@ mod config_tests {
                 .is_err()
         );
         assert!(Args::try_parse_from(["macrdp", "--relay-socket", "--wait-for-address"]).is_err());
+    }
+
+    #[test]
+    fn mission_control_shortcut_is_independent_of_touch() {
+        use clap::Parser;
+        assert!(
+            !Args::try_parse_from(["macrdp", "--direct-touch"])
+                .unwrap()
+                .ctrl_up_mission_control
+        );
+        let p = write_temp("mission_control", "CTRL_UP_MISSION_CONTROL=1");
+        let (args, notes) = args_from_config_with_notes(&p).unwrap();
+        fs::remove_file(&p).ok();
+        assert!(notes.is_empty() && args.ctrl_up_mission_control && !args.direct_touch);
     }
 
     #[test]

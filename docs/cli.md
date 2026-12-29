@@ -126,6 +126,10 @@ Useful CLI flags (see `src/main.rs::Args` for the full set):
                           #   suppressed, on top of the built-in terminal list —
                           #   for editors with an embedded terminal that can't be
                           #   auto-detected (e.g. com.microsoft.VSCode). macOS-only.
+--ctrl-up-mission-control # Open Mission Control for remote Control+Up on macOS.
+                          #   Off by default. Config CTRL_UP_MISSION_CONTROL=1.
+                          #   Uses the system app even if the local shortcut is
+                          #   disabled or changed. Keypad 8 stays independent.
 --pixel-scroll            # Use continuous pixel events for wheel input on both
                           #   axes. Off by default. PIXEL_SCROLL=1. macOS only.
 --direct-touch            # Offer RDPEI gestures on a single Mac display. Swipe

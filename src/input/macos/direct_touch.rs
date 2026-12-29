@@ -158,10 +158,7 @@ impl RdpeiHandler for Channel {
                                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
                         {
                             session.last_mission_control = Some(Instant::now());
-                            if let Some(overview) = &self.overview {
-                                overview.begin();
-                            }
-                            open_mission_control();
+                            super::mission_control::open("RDPEI", self.overview.as_ref());
                         }
                     }
                     Action::BringWindow => {
@@ -280,36 +277,6 @@ impl MacInputHandler {
                 }
             }
         });
-    }
-}
-
-/// Ask Launch Services to open the system app asynchronously. A synthetic
-/// Control-Up can instead reach the focused app when the shortcut is changed.
-fn open_mission_control() {
-    use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
-    use objc2_foundation::{NSError, NSString, NSURL};
-
-    let path = NSString::from_str("/System/Applications/Mission Control.app");
-    let done = block2::RcBlock::new(|_: *mut NSRunningApplication, error: *mut NSError| {
-        if error.is_null() {
-            tracing::info!("RDPEI Mission Control launch accepted");
-        } else {
-            // SAFETY: AppKit supplies the error for the lifetime of this call.
-            let code = unsafe { (*error).code() };
-            tracing::warn!(code, "RDPEI Mission Control launch failed");
-        }
-    });
-    // SAFETY: All arguments live through the asynchronous launch request.
-    // AppKit copies the completion block, which holds no input or session data.
-    unsafe {
-        let config = NSWorkspaceOpenConfiguration::configuration();
-        config.setAddsToRecentItems(false);
-        config.setPromptsUserIfNeeded(false);
-        NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
-            &NSURL::fileURLWithPath(&path),
-            &config,
-            Some(&done),
-        );
     }
 }
 

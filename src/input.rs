@@ -122,6 +122,19 @@ impl MacInputHandler {
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    pub fn with_ctrl_up_mission_control(
+        self,
+        enabled: bool,
+        #[cfg(target_os = "macos")] gfx: Option<&crate::h264::Gfx>,
+    ) -> Self {
+        #[cfg(target_os = "macos")]
+        if enabled {
+            lock_inner(&self.inner).ctrl_up = Some(macos::mission_control::Shortcut::new(gfx));
+        }
+        self
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     pub fn touch_factory(
         &self,
         enabled: bool,
@@ -1300,6 +1313,7 @@ pub(crate) use macos::selective::LocalPlacement;
 mod macos {
     pub(super) mod direct_touch;
     mod focused_window;
+    pub(super) mod mission_control;
     pub(super) mod return_windows;
     pub(super) mod selective;
     use std::collections::HashSet;
@@ -1602,6 +1616,7 @@ mod macos {
         click_right: Option<ClickState>,
         click_middle: Option<ClickState>,
         pub(super) pixel_scroll: bool,
+        pub(super) ctrl_up: Option<mission_control::Shortcut>,
         selection: Option<std::sync::Arc<selective::Selection>>,
         touch: Option<Box<direct_touch::Session>>,
         // Running remainder of raw wheel units not yet converted to a whole
@@ -1741,6 +1756,7 @@ mod macos {
                 click_right: None,
                 click_middle: None,
                 pixel_scroll: false,
+                ctrl_up: None,
                 selection: None,
                 touch: None,
                 scroll_v_accum: 0,
@@ -2019,6 +2035,9 @@ mod macos {
                 // Swallowed hotkey downs: nothing was posted for them, so
                 // nothing to release.
                 self.consumed_keys.clear();
+                if let Some(shortcut) = &mut self.ctrl_up {
+                    shortcut.reset();
+                }
                 self.keycode_keys.clear();
             }
 
@@ -2095,6 +2114,11 @@ mod macos {
             self.focus_in
                 .note_key(scancode, extended, down, monotonic_ms());
             self.num_lock.note_scancode(scancode, extended, down);
+            if let Some(shortcut) = &mut self.ctrl_up {
+                if shortcut.handle(scancode, extended, down, &self.mods) {
+                    return;
+                }
+            }
             // On Windows the Num Lock key only toggles Num Lock, so it posts
             // nothing to the Mac; Pause (Left Ctrl + 0x45) does not toggle it.
             if scancode == SCANCODE_NUM_LOCK && !extended {
