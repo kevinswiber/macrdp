@@ -134,6 +134,17 @@ impl RdpeiHandler for Channel {
                     }
                     Action::Drag(to) => inner.post_move(to.0, to.1),
                     Action::Release => inner.button(CGMouseButton::Left, false),
+                    Action::RevealDock((x, y)) => {
+                        // Only hover on the virtual display. Its edge may have
+                        // moved during a rotation inside the bounds cache TTL.
+                        if inner.target_display_id.is_some() && !inner.mods.any_held() {
+                            inner.cached_bounds = None;
+                            if self.input.display(&mut inner) == display {
+                                inner.post_move(x, y);
+                                tracing::debug!("RDPEI sent bottom-edge hover");
+                            }
+                        }
+                    }
                     Action::Scroll { start, delta } => {
                         if let Some(at) = start {
                             if !session.seen_pan {

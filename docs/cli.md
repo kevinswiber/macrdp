@@ -130,6 +130,8 @@ Useful CLI flags (see `src/main.rs::Args` for the full set):
                           #   axes. Off by default. PIXEL_SCROLL=1. macOS only.
 --direct-touch            # Offer RDPEI gestures on a single Mac display. Swipe
                           #   to scroll, tap to click, hold then move to drag.
+                          #   With --virtual-display, a two-finger tap near
+                          #   the bottom moves the pointer to the Dock edge.
                           #   Off by default. DIRECT_TOUCH=1. Incompatible with
                           #   --multi-monitor. See docs/features.md for gestures.
 --reverse-scroll          # Reverse the mouse-wheel direction (both axes) for the

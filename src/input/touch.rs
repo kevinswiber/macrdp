@@ -42,6 +42,7 @@ pub(super) enum Action {
     },
     Drag(Point),
     Release,
+    RevealDock(Point),
     Scroll {
         start: Option<Point>,
         delta: Delta,
@@ -87,10 +88,19 @@ enum Mode {
     Pinch,
 }
 
+struct Contact {
+    id: u8,
+    down: Point,
+    at: Point,
+    up: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Gesture {
     // At most two. Frames can update only one contact or list them in either order.
-    contacts: Vec<(u8, Point)>,
+    contacts: Vec<Contact>,
+    // Runs from the first down, even when the second finger resets the pan origin.
+    dock_since: Option<Duration>,
     mode: Mode,
     origin: Point,
     last: Point,
@@ -103,6 +113,9 @@ pub(super) struct Gesture {
 
 const HOLD: Duration = Duration::from_millis(400);
 const SLOP: f64 = 6.;
+const DOCK_BAND: f64 = 64.;
+const DOCK_JOIN: Duration = Duration::from_millis(120);
+const DOCK_TAP: Duration = Duration::from_millis(300);
 
 fn distance(a: Point, b: Point) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
@@ -125,13 +138,12 @@ impl Gesture {
 
     pub(super) fn frame(&mut self, frame: &TouchFrame, display: Display, now: Duration) -> Action {
         let mut begin = false;
-        let mut end = false;
         for c in &frame.contacts {
             let flags = c.contact_flags;
             if flags.contains(Flags::CANCELED) || !flags.is_legal() {
                 return self.cancel();
             }
-            let active = self.contacts.iter_mut().find(|(id, _)| *id == c.contact_id);
+            let active = self.contacts.iter_mut().find(|p| p.id == c.contact_id);
             if !flags.intersects(Flags::INCONTACT | Flags::UP) {
                 if active.is_some() {
                     return self.cancel();
@@ -145,24 +157,66 @@ impl Gesture {
                 if active.is_some() || self.contacts.len() == 2 || self.dragging() {
                     return self.cancel();
                 }
-                self.contacts.push((c.contact_id, at));
+                if self.contacts.is_empty() {
+                    self.dock_since = Some(now);
+                } else if self
+                    .dock_since
+                    .is_some_and(|t| now.saturating_sub(t) > DOCK_JOIN)
+                {
+                    self.dock_since = None;
+                }
+                let (_, top, _, height) = display.bounds;
+                if display.letterbox || at.1 < top + height - DOCK_BAND {
+                    self.dock_since = None;
+                }
+                self.contacts.push(Contact {
+                    id: c.contact_id,
+                    down: at,
+                    at,
+                    up: false,
+                });
                 begin = true;
-            } else if let Some((_, pos)) = active {
-                *pos = at;
-                end |= flags.contains(Flags::UP);
+            } else if let Some(p) = active {
+                if p.up {
+                    return self.cancel();
+                }
+                if self.dock_since.is_some() && distance(at, p.down) >= SLOP {
+                    self.dock_since = None;
+                }
+                p.at = at;
+                p.up = flags.contains(Flags::UP);
             } else {
                 // Ignore the remaining finger after a multi-contact release.
                 return self.cancel();
             }
         }
         let (center, span) = match self.contacts.as_slice() {
-            [(_, a)] => (*a, 0.),
-            [(_, a), (_, b)] => (((a.0 + b.0) / 2., (a.1 + b.1) / 2.), distance(*a, *b)),
+            [a] => (a.at, 0.),
+            [a, b] => (
+                ((a.at.0 + b.at.0) / 2., (a.at.1 + b.at.1) / 2.),
+                distance(a.at, b.at),
+            ),
             _ => return Action::None,
         };
-        if end {
-            // End the whole gesture on the first lift. Never promote a remaining
-            // finger to a fresh tap, or fling a drag after its button comes up.
+        if self.contacts.iter().any(|p| p.up) {
+            // A staggered lift can still become a cancellation or a hold. Only
+            // the two-finger shortcut waits for both releases. Use the middle
+            // of the last point row, away from hot corners and adjacent screens.
+            if !begin
+                && self.mode == Mode::Pending
+                && self.contacts.len() == 2
+                && self
+                    .dock_since
+                    .is_some_and(|t| now.saturating_sub(t) <= DOCK_TAP)
+            {
+                if !self.contacts.iter().all(|p| p.up) {
+                    return Action::None;
+                }
+                let (x, y, w, h) = display.bounds;
+                *self = Self::default();
+                return Action::RevealDock((x + (w / 2.).floor(), y + h - 1.));
+            }
+            // Never promote the remaining finger to a fresh tap.
             let action = match self.mode {
                 Mode::Drag => Action::Release,
                 Mode::Pending
@@ -282,6 +336,106 @@ mod tests {
             SCREEN,
             Duration::from_millis(ms),
         )
+    }
+
+    #[test]
+    fn bottom_tap_waits_for_both_fingers_and_hovers_without_clicking() {
+        let mut g = Gesture::default();
+        assert_eq!(send(&mut g, 0, vec![down(7, 200, 1500)]), Action::None);
+        assert_eq!(send(&mut g, 40, vec![down(2, 400, 1480)]), Action::None);
+        assert_eq!(send(&mut g, 85, vec![up(2, 402, 1481)]), Action::None);
+        assert_eq!(
+            send(&mut g, 95, vec![up(7, 202, 1500)]),
+            Action::RevealDock((-597., 889.))
+        );
+        assert_eq!(send(&mut g, 110, vec![up(7, 202, 1500)]), Action::None);
+        send(&mut g, 120, vec![down(7, 200, 1500)]);
+        assert!(matches!(
+            send(&mut g, 200, vec![up(7, 200, 1500)]),
+            Action::Click { right: false, .. }
+        ));
+    }
+
+    #[test]
+    fn dock_edge_tracks_the_secondary_display_in_both_orientations() {
+        for (w, h) in [(1194, 790), (834, 1150)] {
+            for letterbox in [true, false] {
+                let display = Display {
+                    desktop: ((w * 2) as u16, (h * 2) as u16),
+                    bounds: (1512., 0., f64::from(w), f64::from(h)),
+                    letterbox,
+                };
+                let mut g = Gesture::default();
+                let y = h * 2 - 100;
+                let start = TouchFrame::new(0, vec![down(1, 200, y), down(2, 400, y)]);
+                let end = TouchFrame::new(0, vec![up(2, 400, y), up(1, 200, y)]);
+                assert_eq!(g.frame(&start, display, Duration::ZERO), Action::None);
+                let action = g.frame(&end, display, Duration::from_millis(80));
+                assert_eq!(
+                    action,
+                    if letterbox {
+                        Action::None
+                    } else {
+                        Action::RevealDock((1512. + f64::from(w / 2), f64::from(h - 1)))
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dock_requires_a_short_stationary_pair_at_the_bottom() {
+        for (first_y, second_y, join, lift) in [
+            (1300, 1500, 5, 60),
+            (1500, 1300, 5, 60),
+            (1500, 1500, 180, 210),
+            (1500, 1500, 25, 500),
+        ] {
+            let mut g = Gesture::default();
+            send(&mut g, 0, vec![down(1, 200, first_y)]);
+            send(&mut g, join, vec![down(2, 400, second_y)]);
+            assert_eq!(
+                send(
+                    &mut g,
+                    lift,
+                    vec![up(1, 200, first_y), up(2, 400, second_y)]
+                ),
+                Action::None
+            );
+        }
+        for last in [
+            TouchContact::new(2, 400, 1500, Flags::UP | Flags::CANCELED),
+            up(2, 450, 1500),
+            up(2, 400, 1580),
+        ] {
+            let mut g = Gesture::default();
+            send(&mut g, 0, vec![down(1, 200, 1500), down(2, 400, 1500)]);
+            assert_eq!(send(&mut g, 30, vec![up(1, 200, 1500)]), Action::None);
+            assert_eq!(send(&mut g, 40, vec![last]), Action::None);
+        }
+    }
+
+    #[test]
+    fn bottom_edge_scroll_and_pinch_do_not_reveal_the_dock_on_release() {
+        for pinch in [false, true] {
+            let mut g = Gesture::default();
+            send(&mut g, 0, vec![down(1, 200, 1500), down(2, 400, 1500)]);
+            if pinch {
+                assert_eq!(
+                    send(&mut g, 25, vec![moved(1, 160, 1500), moved(2, 440, 1500)]),
+                    Action::ZoomIn
+                );
+            } else {
+                assert!(matches!(
+                    send(&mut g, 25, vec![moved(1, 200, 1450), moved(2, 400, 1450)]),
+                    Action::Scroll { .. }
+                ));
+            }
+            assert_eq!(
+                send(&mut g, 160, vec![up(1, 200, 1500), up(2, 400, 1500)]),
+                Action::None
+            );
+        }
     }
 
     #[test]
