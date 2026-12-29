@@ -616,7 +616,11 @@ impl Session {
         let redraw = prepared.is_some() && copies == 0 && encoded >= body::LARGE;
         let mut clear_seq = None;
         let mut clear_count = 0;
-        if encoded >= body::PATCH_MIN {
+        // Probe smaller repairs only after an in-place scroll or move.
+        // Saved-view recalls keep their existing overlay threshold.
+        if encoded >= body::PATCH_MIN
+            || (copies > 0 && !restored && encoded >= body::COPY_PATCH_MIN)
+        {
             if let (Some(surface), Some(body), Some(capture)) =
                 (encoder.surface, prepared.as_mut(), previous)
             {

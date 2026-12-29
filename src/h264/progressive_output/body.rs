@@ -15,6 +15,7 @@ use ironrdp_pdu::codecs::rfx::RfxRectangle;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
 pub(super) const LARGE: usize = 48 * 1024;
+pub(super) const COPY_PATCH_MIN: usize = 1024;
 pub(super) const PATCH_MIN: usize = 5 * 1024;
 
 fn bitmap(surface: u16, data: Vec<u8>) -> GfxPdu {
@@ -306,10 +307,16 @@ impl Body {
             ),
             Repairs::Residual => {
                 let limit = if large { 256 } else { 96 } * 1024;
-                if !(PATCH_MIN..limit).contains(&current) {
+                if has_copies && (COPY_PATCH_MIN..PATCH_MIN).contains(&current) {
+                    // A scroll often leaves only a few rows to paint. Cap
+                    // both the work and the raw data for these small wins.
+                    if self.repairs.len() > 8 {
+                        return 0;
+                    }
+                    (self.repairs.as_slice(), 32 * 1024, 16 * 1024)
+                } else if !(PATCH_MIN..limit).contains(&current) {
                     return 0;
-                }
-                if large {
+                } else if large {
                     (
                         self.repairs.as_slice(),
                         crate::progressive::MAX_LARGE_REPAIR_PIXELS,
@@ -650,6 +657,33 @@ mod tests {
             },
         ];
         check_repairs(rects, 30_000, 3);
+    }
+
+    #[test]
+    fn small_copied_patches_must_fit_the_tighter_budget() {
+        let strips = |count: u16| {
+            (0..count)
+                .map(|i| RfxRectangle {
+                    x: 0,
+                    y: i * 12,
+                    width: 96,
+                    height: 4,
+                })
+                .collect()
+        };
+        check_repairs(strips(3), 3000, 3);
+        check_repairs(strips(3), 800, 0);
+        check_repairs(strips(9), 3000, 0);
+        check_repairs(
+            vec![RfxRectangle {
+                x: 0,
+                y: 0,
+                width: 512,
+                height: 65,
+            }],
+            3000,
+            0,
+        );
     }
 
     #[test]

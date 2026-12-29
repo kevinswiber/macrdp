@@ -569,12 +569,28 @@ pub(super) fn split(
             trim_run(r, dy, stride, old, new, &mut moves);
         }
         residual.retain(|r| r.height != 0);
-        // Extra runs can start inside a tile row. Within that row their
-        // columns are disjoint from every other copy.
-        moves.sort_by_key(|r| r.y);
     }
-    // Horizontal runs are in row-major order. Moving right or down
-    // requires reverse order so earlier commands preserve unread sources.
+    if scroll {
+        // All verified runs have the same displacement and disjoint
+        // destinations. Join only touching rows of exactly the same span.
+        // A clipped edge or a gap needing paint must stay separate.
+        moves.sort_unstable_by_key(|r| (r.x, r.width, r.y));
+        moves.dedup_by(|next, prev| {
+            if next.x == prev.x && next.width == prev.width && next.y == prev.y + prev.height {
+                prev.height += next.height;
+                true
+            } else {
+                false
+            }
+        });
+        // For vertical moves the read order follows y. For horizontal
+        // moves it follows x (already sorted), even for a tall strip
+        // spanning several rows with different neighbours.
+        if dy != 0 {
+            moves.sort_unstable_by_key(|r| r.y);
+        }
+    }
+    // Moving right or down must read the far end first.
     if dx < 0 || dy < 0 {
         moves.reverse();
     }
@@ -1272,6 +1288,40 @@ mod tests {
                 p[index] = p[index].abs_diff(delta);
             }
             assert!(!matches(&stripes, &new));
+        }
+    }
+
+    #[test]
+    fn touching_scroll_rows_become_one_copy_in_each_direction() {
+        const W: u16 = 256;
+        let old: Vec<u8> = (0..384u16)
+            .flat_map(|y| (0..W).flat_map(move |x| [x as u8, y as u8, (y >> 8) as u8, 255]))
+            .collect();
+        for (dx, dy) in [(0, 11), (0, -11), (9, 0), (-9, 0)] {
+            let mut next = old.clone();
+            for y in 64..320i32 {
+                let from = ((y + dy) * i32::from(W) + 64 + dx) as usize * 4;
+                let to = (y * i32::from(W) + 64) as usize * 4;
+                next[to..to + 512].copy_from_slice(&old[from..from + 512]);
+            }
+            let mut dirty = vec![super::RfxRectangle {
+                x: 64,
+                y: 64,
+                width: 128,
+                height: 256,
+            }];
+            let copies = super::split(
+                1,
+                1,
+                W,
+                super::Shift::Exact { dx, dy },
+                &old,
+                &next,
+                &mut dirty,
+            );
+            assert!(dirty.is_empty());
+            assert_eq!(copies.len(), 1);
+            assert!(super::after_copies(usize::from(W) * 4, &old, &old, &copies) == next);
         }
     }
 

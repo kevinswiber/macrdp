@@ -3038,6 +3038,7 @@ async fn progressive_session(motion: bool) -> Result<()> {
         lossless: Vec<(ironrdp_pdu::geometry::ExclusiveRectangle, Vec<u8>)>,
         origins: Vec<(u16, u16)>,
         moves: Vec<(i32, i32)>,
+        destinations: Vec<(u16, u16, u16, u16)>,
         screens: Vec<(u16, u16)>,
     }
     struct Client(Arc<Mutex<Received>>);
@@ -3060,7 +3061,7 @@ async fn progressive_session(motion: bool) -> Result<()> {
         fn on_surface_to_surface(&mut self, pdu: &ironrdp_egfx::pdu::SurfaceToSurfacePdu) {
             let mut received = self.0.lock().unwrap();
             assert!(
-                received.origins.is_empty(),
+                received.origins.is_empty() && received.lossless.is_empty(),
                 "copy must precede residual tiles"
             );
             if pdu.source_surface_id != pdu.destination_surface_id {
@@ -3072,6 +3073,9 @@ async fn progressive_session(motion: bool) -> Result<()> {
             assert_eq!(pdu.destination_points.len(), 1);
             let point = &pdu.destination_points[0];
             let r = &pdu.source_rectangle;
+            received
+                .destinations
+                .push((point.x, point.y, r.right - r.left, r.bottom - r.top));
             received.moves.push((
                 i32::from(r.left) - i32::from(point.x),
                 i32::from(r.top) - i32::from(point.y),
@@ -3333,10 +3337,8 @@ async fn progressive_session(motion: bool) -> Result<()> {
                         9 | 13 => assert_eq!(state.origins, [(0, 0)]),
                         10 | 14 | 15 | 17 | 18 => assert!(state.origins.is_empty()),
                         5 => {
-                            assert!(
-                                !state.moves.is_empty()
-                                    && state.moves.iter().all(|&d| d == (0, 64))
-                            );
+                            assert_eq!(state.moves, [(0, 64)]);
+                            assert_eq!(state.destinations, [(0, 0, w, h - 64)]);
                             assert!(state.origins.is_empty());
                             assert_eq!(state.payloads.len(), 5);
                         }
@@ -3358,6 +3360,7 @@ async fn progressive_session(motion: bool) -> Result<()> {
                         }
                     }
                     state.moves.clear();
+                    state.destinations.clear();
                     state.origins.clear();
                 }
                 // Two single-pixel repairs in one message between full updates.
@@ -3523,10 +3526,12 @@ async fn progressive_session(motion: bool) -> Result<()> {
                     wait_for_count(&gfx, 0).await?;
                     let mut state = received.lock().unwrap();
                     if frame == 29 {
-                        assert_eq!(state.moves, vec![(37, 0); usize::from(HEIGHT / TILE)]);
+                        assert_eq!(state.moves, [(37, 0)]);
+                        assert_eq!(state.destinations, [(64, 0, 960 - 64, HEIGHT)]);
                         assert!(state.origins.is_empty() && state.lossless.is_empty());
                     }
                     state.moves.clear();
+                    state.destinations.clear();
                     state.origins.clear();
                     state.lossless.clear();
                 }
