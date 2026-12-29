@@ -301,6 +301,33 @@ mod tests {
     }
 
     #[test]
+    fn lazy_search_keeps_the_twelfth_candidate_after_a_collision() {
+        // The pending 5:(q and following :(qM share a bucket. The only
+        // long match is twelve links back *after* skipping that literal.
+        let tail = b":(qMabcdefghijklmnopqrstuvwxyz0";
+        let mut data = tail.to_vec();
+        for i in 0..11 {
+            data.extend_from_slice(b"5:(q");
+            data.push(i);
+        }
+        data.push(b'5');
+        let at = data.len();
+        data.extend_from_slice(tail);
+        assert_eq!(key(&data, at - 1), key(&data, at));
+        let found = Index::new(&data).best(&data, at, true);
+        assert_eq!((found.distance, found.len), (at, tail.len()));
+
+        // Produced by the previous streaming index at f66ac37.
+        let expected = [
+            224, 36, 236, 40, 56, 147, 76, 38, 35, 25, 144, 203, 254, 103, 52, 26, 77, 70, 179, 97,
+            180, 220, 111, 56, 28, 78, 71, 51, 161, 212, 236, 119, 60, 30, 79, 67, 1, 175, 97, 65,
+            199, 17, 44, 102, 37, 141, 34, 88, 214, 37, 141, 209, 44, 111, 137, 99, 132, 75, 28,
+            98, 88, 229, 18, 199, 56, 150, 58, 13, 123, 73, 191, 112, 3,
+        ];
+        assert_eq!(pack(&data), expected);
+    }
+
+    #[test]
     fn four_byte_keys_never_straddle_a_segment_boundary() {
         let mut data = vec![0; SEGMENT - 3];
         data.extend_from_slice(b"AAAAAAAA");
