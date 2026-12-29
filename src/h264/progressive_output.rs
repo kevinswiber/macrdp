@@ -5,7 +5,7 @@
 mod body;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure, Result};
@@ -281,6 +281,7 @@ impl Queue {
 
 struct Session {
     queue: Mutex<Queue>,
+    progress: Condvar,
     cancelled: AtomicBool,
     dims: (u16, u16),
     motion: bool,
@@ -304,6 +305,7 @@ impl Drop for Output {
         // old connection events before the next client starts.
         let _guard = self.0.queue.lock().unwrap_or_else(|e| e.into_inner());
         self.0.cancelled.store(true, Ordering::Release);
+        self.0.progress.notify_one();
     }
 }
 
@@ -333,6 +335,7 @@ impl Output {
                 idle: Some(Encoder::default()),
                 ..Queue::default()
             }),
+            progress: Condvar::new(),
             cancelled: AtomicBool::new(false),
             dims,
             motion,
@@ -357,6 +360,7 @@ impl Output {
             queue.waiting_for_ack = false;
             self.start_pending(&mut queue);
         }
+        self.0.progress.notify_one();
     }
 
     pub(super) fn pause(&self) {
@@ -365,6 +369,7 @@ impl Output {
         queue.recent.overview_until = None;
         queue.recent.overview_started = None;
         queue.pending = None;
+        self.0.progress.notify_one();
         // Capture retains the last image and submits a full repaint on resume.
         // Keep the existing surface, its frame sequence and any ACK debt.
     }
@@ -483,23 +488,38 @@ impl Session {
                     if !settling && !wait_for_recent && !recent.pacing(&encoder, now) {
                         break (queue.pending.take().unwrap(), queue.generation);
                     }
+                    drop(server);
                     if !settling && queue.can_probe(&encoder, outstanding, now) {
                         let frame = queue.pending.take().unwrap();
                         let generation = queue.generation;
                         drop(queue);
-                        drop(server);
                         let small = local_edit(
                             self.dims,
                             encoder.previous.as_deref().unwrap(),
                             &frame.pixels,
                         );
-                        let mut queue = self.queue.lock().unwrap();
+                        queue = self.queue.lock().unwrap();
                         if let Some(frame) = queue.finish_probe(frame, generation, small) {
                             break (frame, generation);
                         }
+                        // Acknowledgment or pause during the comparison.
+                        if queue.recent.ids[1].is_none()
+                            || queue.generation != generation
+                            || self.cancelled.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
                     }
+                    // Release the queue atomically with sleeping. An ACK can
+                    // release a large frame immediately. Keep the old poll
+                    // interval for deadlines, closure and missed feedback.
+                    // Always reacquire the pipeline before the queue above.
+                    drop(
+                        self.progress
+                            .wait_timeout(queue, Duration::from_millis(5))
+                            .unwrap(),
+                    );
                 }
-                std::thread::sleep(Duration::from_millis(5));
             };
             if let Err(error) = self.send(&mut encoder, frame, generation) {
                 warn!(
@@ -1063,6 +1083,30 @@ mod tests {
         }
         drop(output);
         assert!(session.commit_guard(1).is_none());
+    }
+
+    #[tokio::test]
+    async fn acknowledgment_wakes_pacing_without_clearing_a_newer_frame() {
+        let output = parked_output(true);
+        let session = &output.0;
+        let mut queue = session.queue.lock().unwrap();
+        queue.waiting_for_ack = false;
+        queue.recent.sent(10, body::LARGE);
+        queue.recent.sent(11, body::LARGE);
+        std::thread::scope(|scope| {
+            // The callback cannot take the queue until the wait releases it.
+            scope.spawn(|| output.acknowledged(10, false));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut queue = queue;
+            while queue.recent.full() {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                let (guard, timeout) = session.progress.wait_timeout(queue, wait).unwrap();
+                assert!(!timeout.timed_out(), "ACK did not wake the paced worker");
+                queue = guard;
+            }
+            assert!(queue.recent.ids[0].is_none());
+            assert_eq!(queue.recent.ids[1].unwrap().0, 11);
+        });
     }
 
     #[test]
