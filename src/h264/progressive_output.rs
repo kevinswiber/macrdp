@@ -622,23 +622,14 @@ impl Session {
             {
                 let seq = self.refine.lock().unwrap().next_seq();
                 let reference = encoder.represented.as_deref().unwrap_or(capture);
-                let overlay = recalled
-                    .as_deref()
-                    .or(redraw.then_some(reference))
-                    .and_then(|base| {
-                        body.prefer_overlay(surface, self.dims, &frame.pixels, base, seq)
-                    });
-                if let Some((count, next)) = overlay {
-                    clear_count = count;
-                    represented = next;
-                } else if redraw
-                    && body.prefer_clear(surface, self.dims, &frame.pixels, reference, seq)
-                {
-                    clear_count = 1;
-                    represented = None;
-                } else {
-                    clear_count = body.prefer_repairs(surface, self.dims, &frame.pixels, seq);
-                }
+                clear_count = body.prefer_lossless(
+                    surface,
+                    self.dims,
+                    &frame.pixels,
+                    recalled.as_deref().or(redraw.then_some(reference)),
+                    seq,
+                    &mut represented,
+                );
                 if clear_count > 0 {
                     clear_seq = Some(seq);
                     advances_codec = false;

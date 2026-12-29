@@ -10,7 +10,7 @@ use ironrdp_dvc::DvcMessage;
 use ironrdp_egfx::pdu::{Codec1Type, WireToSurface1Pdu};
 use ironrdp_egfx::pdu::{Codec2Type, GfxPdu, PixelFormat, WireToSurface2Pdu};
 use ironrdp_graphics::clearcodec::ClearCodecEncoder;
-use ironrdp_graphics::zgfx::{self, CompressionMode, Compressor};
+use ironrdp_graphics::zgfx;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
 pub(super) const LARGE: usize = 48 * 1024;
@@ -28,23 +28,10 @@ fn bitmap(surface: u16, data: Vec<u8>) -> GfxPdu {
 
 fn wrap(pdu: GfxPdu, compress: bool) -> Result<DvcMessage> {
     let raw = encode_vec(&pdu)?;
-    // The pipeline uses CompressionMode::Never. References from an independent
-    // compressor reach only into this one PDU, even after a cancelled capture.
-    // Bound work on very large/photo-like frames, and never expand a segment.
-    // Progressive already entropy-codes tiles. Probe at most 8 KiB so a
-    // mostly incompressible redraw doesn't spend tens of ms in ZGFX. Probe
-    // inside the tile data. Headers and flat title bars bias the prefix.
-    let bytes = if compress
-        && (LARGE..=1024 * 1024).contains(&raw.len())
-        && Compressor::new()
-            .compress(&raw[raw.len() / 2..raw.len() / 2 + 8192])
-            .is_ok_and(|probe| probe.len() * 10 < 8192 * 9)
-    {
-        zgfx::compress_and_wrap_egfx(&raw, &mut Compressor::new(), CompressionMode::Auto)
-            .unwrap_or_else(|_| zgfx::wrap_uncompressed(&raw))
-    } else {
-        zgfx::wrap_uncompressed(&raw)
-    };
+    let bytes = compress
+        .then(|| compress::progressive(&raw))
+        .flatten()
+        .unwrap_or_else(|| zgfx::wrap_uncompressed(&raw));
     Ok(Box::new(ZgfxMessage {
         bytes,
         name: "Progressive graphics command",
@@ -58,8 +45,8 @@ pub(super) struct Body {
 }
 
 // Only compare the pixels that can still expand the horizontal bounds.
-// The caller supplies the original source behind reused pixels, so a
-// full repair of this rectangle also retires any resampled reference.
+// Both images reflect the source samples represented on the client,
+// including retained samples outside the current damage.
 fn changed_rect(w: u16, h: u16, before: &[u8], after: &[u8]) -> Option<ExclusiveRectangle> {
     let stride = usize::from(w) * 4;
     if stride == 0 || before.len() != after.len() || after.len() != stride * usize::from(h) {
@@ -109,6 +96,39 @@ impl Body {
             marker,
             repairs: update.repairs,
         })
+    }
+
+    /// The optional reference describes a redraw or the result of a saved
+    /// view recall. Only replace it if the chosen repair changed coverage.
+    pub(super) fn prefer_lossless(
+        &mut self,
+        surface: u16,
+        dims: (u16, u16),
+        pixels: &[u8],
+        reference: Option<&[u8]>,
+        first: u8,
+        represented: &mut Option<Vec<u8>>,
+    ) -> usize {
+        if let Some((count, next)) =
+            reference.and_then(|base| self.prefer_overlay(surface, dims, pixels, base, first))
+        {
+            *represented = next;
+            return count;
+        }
+        // Try compact strips first. When they miss their budget, a single
+        // rectangle can still compress well. Never discard surface copies.
+        let count = self.prefer_repairs(surface, dims, pixels, first);
+        if count != 0 || self.commands.len() != 1 {
+            return count;
+        }
+        // Compare the planned paint with the previous client image.
+        // Rounded edges left untouched on earlier frames can otherwise
+        // stretch a small redraw across the whole screen. Sending exactly
+        // the planned pixels also keeps the existing reference valid.
+        let planned = represented.as_deref().unwrap_or(pixels);
+        usize::from(
+            reference.is_some_and(|base| self.prefer_clear(surface, dims, planned, base, first)),
+        )
     }
 
     /// Keep any surface copies, replacing only their final bitmap. Combining
@@ -249,8 +269,8 @@ impl Body {
         sequence: u8,
     ) -> bool {
         let current = self.bytes();
-        if current < 96 * 1024
-            || pixels.len() > crate::progressive::SMALL_FRAME_BYTES
+        if current < LARGE
+            || pixels.len() > crate::progressive::MAX_REFERENCE_BYTES
             || pixels.len() <= 1024 * 4
             || w > 4096
             || h > 4096
@@ -263,11 +283,14 @@ impl Body {
         };
         let stride = usize::from(w) * 4;
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-        if usize::from(w) * usize::from(h) <= 1024 {
+        // Limit packing and run detection to the same two million pixels
+        // as before, regardless of the size of the surrounding display.
+        let area = usize::from(w) * usize::from(h);
+        if area <= 1024 || area > crate::progressive::SMALL_FRAME_BYTES / 4 {
             return false;
         }
         let packed;
-        let pixels = if usize::from(w) * usize::from(h) * 4 == pixels.len() {
+        let pixels = if area * 4 == pixels.len() {
             pixels
         } else {
             packed = crate::refine::copy_rect(
@@ -307,9 +330,8 @@ impl Body {
         const SAMPLE: usize = 16 * 1024;
         if data.len() > current * 2 && data.len() >= 2 * SAMPLE {
             let middle = data.len() / 2;
-            if !Compressor::new()
-                .compress(&data[middle..middle + SAMPLE])
-                .is_ok_and(|sample| sample.len() * 2 < SAMPLE)
+            if !compress::clear(&data[middle..middle + SAMPLE])
+                .is_some_and(|sample| sample.len() * 2 < SAMPLE)
             {
                 return false;
             }
@@ -753,6 +775,146 @@ mod tests {
         *pixels.last_mut().unwrap() = 0;
         let r = changed_rect(181, 139, &old, &pixels).unwrap();
         assert_eq!((r.left, r.top, r.right, r.bottom), (0, 0, 181, 139));
+    }
+
+    #[test]
+    fn retina_redraw_compresses_a_small_window_and_preserves_surrounding_pixels() {
+        const W: usize = 2388;
+        const H: usize = 1580;
+        let dims = (W as u16, H as u16);
+        let old = [65, 44, 32, 255].repeat(W * H);
+        let mut frame = old.clone();
+        // Deliberately unaligned edges. The run data crosses a ZGFX segment.
+        for y in 319..895 {
+            for x in 387..1411 {
+                let at = (y * W + x) * 4;
+                frame[at..at + 3].copy_from_slice(&[10 + (x / 8 % 50) as u8, (y % 13) as u8, 193]);
+            }
+        }
+        let mut body = Body::prepare(
+            4,
+            Update {
+                bitmap: Some(trial_bitmap(70_000)),
+                repairs: vec![ironrdp_pdu::codecs::rfx::RfxRectangle {
+                    x: 387,
+                    y: 319,
+                    width: 1024,
+                    height: 576,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Previously tolerated rounding outside the moving window can
+        // span the entire desktop. Only the window needs a new paint.
+        let mut capture = old.clone();
+        for at in [0, old.len() - 4] {
+            capture[at] += 1;
+            frame[at] += 1;
+        }
+        let planned = crate::progressive::encode_update(
+            dims.0,
+            dims.1,
+            &frame,
+            Some(&capture),
+            1,
+            Some(crate::progressive::Motion {
+                represented: Some(&old),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert!(planned.copies.is_empty());
+        let mut represented = planned.represented;
+        assert!(represented.is_some());
+        let mut state = crate::refine::Refine::default();
+        state.on_chunk_sent(0, 255);
+        let seq = state.next_seq();
+        let count = body.prefer_lossless(4, dims, &frame, Some(&old), seq, &mut represented);
+        assert_eq!(count, 1);
+        state.on_chunk_sent(seq, count);
+        assert_eq!(state.next_seq(), 0);
+        assert!(body.bytes() < 56_000);
+        let mut raw = Vec::new();
+        Decompressor::new()
+            .decompress(&encode_vec(&*body.commands[0]).unwrap(), &mut raw)
+            .unwrap();
+        let GfxPdu::WireToSurface1(pdu) = ironrdp_core::decode(&raw).unwrap() else {
+            panic!()
+        };
+        assert_eq!(pdu.surface_id, 4);
+        assert_eq!(pdu.codec_id, Codec1Type::ClearCodec);
+        let r = pdu.destination_rectangle;
+        assert_eq!((r.left, r.top, r.right, r.bottom), (387, 319, 1411, 895));
+        assert_eq!(pdu.bitmap_data[1], 255);
+        let mut decoder = ironrdp_graphics::clearcodec::ClearCodecDecoder::new();
+        let decoded = decoder.decode(&pdu.bitmap_data, 1024, 576).unwrap();
+        let mut replay = old;
+        for (y, line) in decoded.as_chunks::<{ 1024 * 4 }>().0.iter().enumerate() {
+            let at = ((y + 319) * W + 387) * 4;
+            replay[at..at + line.len()].copy_from_slice(line);
+        }
+        assert!(Some(&replay) == represented.as_ref());
+        frame[0] -= 1;
+        let last = frame.len() - 4;
+        frame[last] -= 1;
+        assert!(replay == frame);
+    }
+
+    #[test]
+    fn rejected_strips_never_replace_a_saved_view_copy() {
+        let before = [10, 20, 30, 255].repeat(512 * 512);
+        let after = [20, 30, 40, 255].repeat(512 * 512);
+        let mut body = Body::prepare(
+            4,
+            Update {
+                bitmap: Some(trial_bitmap(LARGE - 30)),
+                copies: vec![crate::progressive::screen_copy(2, 4, 512, 512)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(body.bytes() >= LARGE);
+        let commands = |body: &Body| {
+            body.commands
+                .iter()
+                .map(|cmd| encode_vec(&**cmd).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let original = commands(&body);
+        let mut represented = Some(after.clone());
+        assert_eq!(
+            body.prefer_lossless(4, (512, 512), &after, Some(&before), 255, &mut represented),
+            0
+        );
+        assert_eq!(commands(&body), original);
+        assert!(represented.as_ref() == Some(&after));
+    }
+
+    #[test]
+    fn redraw_limits_the_changed_bounds_to_two_million_pixels() {
+        let old = [0, 0, 0, 255].repeat(2001 * 1000);
+        let mut frame = [1, 2, 3, 255].repeat(2001 * 1000);
+        let mut body = Body::prepare(
+            4,
+            Update {
+                bitmap: Some(trial_bitmap(70_000)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let saved = encode_vec(&*body.commands[0]).unwrap();
+        let mut represented = None;
+        assert_eq!(
+            body.prefer_lossless(4, (2001, 1000), &frame, Some(&old), 0, &mut represented),
+            0
+        );
+        assert!(represented.is_none());
+        for row in frame.as_chunks_mut::<{ 2001 * 4 }>().0 {
+            row[2000 * 4..].copy_from_slice(&[0, 0, 0, 255]);
+        }
+        assert_eq!(encode_vec(&*body.commands[0]).unwrap(), saved);
+        assert!(body.prefer_clear(4, (2001, 1000), &frame, &old, 1));
     }
 
     #[test]

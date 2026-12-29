@@ -419,12 +419,6 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   matching alpha, existing contrast and at
                           #   least 4,096 pixels of repairs. Retain original
                           #   samples to prevent drift across frames.
-                          #   Otherwise a redraw with no copies that
-                          #   costs at least 96 KiB may use ClearCodec with ZGFX
-                          #   for the bounds of the changed pixels. This requires
-                          #   at most two million pixels, neither dimension over
-                          #   4096, and at least 20% savings on the bitmap PDU.
-                          #   Highly detailed images can skip this comparison.
                           #   From 5 KiB to below 96 KiB the encoder can send
                           #   up to 24 lossless repairs (131,072 pixels total)
                           #   in one ZGFX message. After ordered surface copies,
@@ -441,6 +435,14 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   It keeps the Progressive bitmap
                           #   unless this saves at least 20%. Each sent repair
                           #   consumes one ClearCodec sequence number.
+                          #   If the overlay and strip repairs miss, a redraw
+                          #   without copies costing at least 48 KiB can use
+                          #   one lossless ClearCodec rectangle with ZGFX.
+                          #   The changed bounds must fit two million pixels
+                          #   on a desktop of up to four million pixels and
+                          #   at most 4096 pixels per side. The rectangle must
+                          #   save at least 20% over the Progressive command.
+                          #   Highly detailed images can skip the comparison.
                           #   For a 1x desktop, omitting --virtual-display-hidpi
                           #   also avoids resampling a 2x backing display.
                           #   To match a 200% client at Retina resolution, use

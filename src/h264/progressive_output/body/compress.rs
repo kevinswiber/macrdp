@@ -1,4 +1,4 @@
-//! Bounded ZGFX search for a single batch of ClearCodec repairs.
+//! Bounded ZGFX search within one Progressive PDU or ClearCodec batch.
 //!
 //! Only reference earlier bytes in this batch. A capture can be superseded
 //! before enqueue, and other graphics commands can occupy the same channel.
@@ -14,6 +14,18 @@ const SEGMENT: usize = u16::MAX as usize;
 const MAX_INPUT: usize = 1024 * 1024;
 const RAW: u8 = 0x04;
 const COMPRESSED: u8 = 0x24;
+
+/// Progressive already entropy-codes tiles. Sample the middle to avoid
+/// taking a flat title bar as evidence for compressing the whole bitmap.
+pub(super) fn progressive(data: &[u8]) -> Option<Vec<u8>> {
+    const SAMPLE: usize = 8192;
+    if !(super::LARGE..=MAX_INPUT).contains(&data.len()) {
+        return None;
+    }
+    let mid = data.len() / 2;
+    let probe = pack(&data[mid..mid + SAMPLE]);
+    (probe.len() * 10 < SAMPLE * 9).then(|| pack(data))
+}
 
 /// Keep the existing codec for small commands and for payloads outside
 /// the search budget. At most 256 KiB of heads and 4 MiB of links.
@@ -275,6 +287,22 @@ mod tests {
                 &zgfx::wrap_compressed(&bits.finish()),
                 &expected,
             );
+        }
+    }
+
+    #[test]
+    fn progressive_skips_noise_and_limits_work_to_one_mib() {
+        assert!(progressive(&noise(128 * 1024)).is_none());
+        assert!(progressive(&vec![42; super::super::LARGE - 1]).is_none());
+        assert!(progressive(&vec![42; MAX_INPUT + 1]).is_none());
+        let mut client = Decompressor::new();
+        for size in [super::super::LARGE, SEGMENT, SEGMENT + 1, MAX_INPUT] {
+            let mut data = noise(size);
+            let mid = size / 2;
+            data[mid..mid + 8192].fill(0);
+            let packed = progressive(&data).unwrap();
+            assert!(packed.len() <= zgfx::wrap_uncompressed(&data).len());
+            decode(&mut client, &packed, &data);
         }
     }
 
