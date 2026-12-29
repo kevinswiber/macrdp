@@ -479,6 +479,20 @@ pub(super) fn translation(
     })
 }
 
+// Merge touching rows without including a single extra pixel. The
+// resulting spans are in left-to-right order for horizontal moves.
+fn join_rows(runs: &mut Vec<RfxRectangle>) {
+    runs.sort_unstable_by_key(|r| (r.x, r.width, r.y));
+    runs.dedup_by(|next, prev| {
+        if next.x == prev.x && next.width == prev.width && next.y == prev.y + prev.height {
+            prev.height += next.height;
+            true
+        } else {
+            false
+        }
+    });
+}
+
 pub(super) fn split(
     source: u16,
     surface: u16,
@@ -571,18 +585,7 @@ pub(super) fn split(
         residual.retain(|r| r.height != 0);
     }
     if scroll {
-        // All verified runs have the same displacement and disjoint
-        // destinations. Join only touching rows of exactly the same span.
-        // A clipped edge or a gap needing paint must stay separate.
-        moves.sort_unstable_by_key(|r| (r.x, r.width, r.y));
-        moves.dedup_by(|next, prev| {
-            if next.x == prev.x && next.width == prev.width && next.y == prev.y + prev.height {
-                prev.height += next.height;
-                true
-            } else {
-                false
-            }
-        });
+        join_rows(&mut moves);
         // For vertical moves the read order follows y. For horizontal
         // moves it follows x (already sorted), even for a tall strip
         // spanning several rows with different neighbours.
@@ -625,30 +628,86 @@ pub(super) fn repairs(
     runs: &[RfxRectangle],
     copied: bool,
 ) -> Vec<RfxRectangle> {
-    if before.len() > MAX_REFERENCE_BYTES || runs.len() > super::MAX_LARGE_REPAIRS {
+    // An edge beside a scrolling pane may occupy one run per tile row.
+    // Inspect up to two batches, keeping the original comparison budget
+    // and requiring the final rectangles to fit one batch.
+    let limit = super::MAX_LARGE_REPAIRS;
+    let max_runs = if copied { 2 * limit } else { limit };
+    if before.len() > MAX_REFERENCE_BYTES || runs.len() > max_runs {
         return Vec::new();
     }
-    let padding = if copied { runs.len() * TILE * TILE } else { 0 };
+    let padding = if copied {
+        runs.len().min(limit) * TILE * TILE
+    } else {
+        0
+    };
     if super::area(runs) > (super::MAX_LARGE_REPAIR_PIXELS + padding) as u64 {
         return Vec::new();
     }
-    let trimmed: Vec<_> = runs
+    let mut trimmed: Vec<_> = runs
         .iter()
         .filter_map(|r| super::bounds(stride, before, after, r))
         .collect();
-    if super::area(&trimmed) > super::MAX_LARGE_REPAIR_PIXELS as u64 {
+    let area = super::area(&trimmed);
+    if area > super::MAX_LARGE_REPAIR_PIXELS as u64 {
         return Vec::new();
     }
-    split_sparse(stride, before, after, &trimmed)
+    if copied && trimmed.len() > super::MAX_REPAIRS {
+        join_rows(&mut trimmed);
+        if trimmed.len() > limit {
+            return Vec::new();
+        }
+        // A full-width strip can contain both scrolling text and a
+        // neighbouring edge. Separate their columns before scanning rows.
+        let runs = split_columns(stride, before, after, &trimmed).unwrap_or(trimmed);
+        return split_edges(stride, before, after, runs);
+    }
+    if area > 128 * 1024 {
+        return trimmed;
+    }
+    split_columns(stride, before, after, &trimmed)
+        .filter(|pieces| super::area(pieces) * 3 <= area * 2)
         .or_else(|| {
-            let area = super::area(&trimmed);
-            if !(16384..=128 * 1024).contains(&area) {
+            if area < 16384 {
                 return None;
             }
             let (strips, _) = scan_strips(stride, before, after, &trimmed, false)?;
             (super::area(&strips) * 3 <= area * 2).then_some(strips)
         })
         .unwrap_or(trimmed)
+}
+
+// One complex run (for example, newly exposed text) mustn't preclude
+// extracting a thin outline elsewhere. Reserve one command per remaining
+// run and only spend extra commands on simple edges and corners.
+fn split_edges(
+    stride: usize,
+    before: &[u8],
+    after: &[u8],
+    runs: Vec<RfxRectangle>,
+) -> Vec<RfxRectangle> {
+    let mut spare = super::MAX_LARGE_REPAIRS - runs.len();
+    let mut pieces = Vec::with_capacity(runs.len());
+    for r in runs {
+        let area = u64::from(r.width) * u64::from(r.height);
+        if spare > 0 && (4096..=128 * 1024).contains(&area) {
+            let span = std::slice::from_ref(&r);
+            if let Some((strips, _)) = scan_strips(stride, before, after, span, false) {
+                // Allow all four sides of a closed outline.
+                if (1..=4).contains(&strips.len())
+                    && strips.len() <= spare + 1
+                    && super::area(&strips) * 3 <= area * 2
+                {
+                    spare -= strips.len() - 1;
+                    pieces.extend(strips);
+                    continue;
+                }
+            }
+        }
+        pieces.push(r);
+    }
+    join_rows(&mut pieces);
+    pieces
 }
 
 // A selection and a thin focus border can touch the same columns on
@@ -767,14 +826,13 @@ fn rounded_edges(
 // A narrow focus border can extend a text repair across an otherwise
 // unchanged pane. Separate groups of changed columns, then trim each
 // group vertically. The reference here already includes all ordered copies.
-fn split_sparse(
+fn split_columns(
     stride: usize,
     before: &[u8],
     after: &[u8],
     trimmed: &[RfxRectangle],
 ) -> Option<Vec<RfxRectangle>> {
-    let area = super::area(trimmed);
-    if !(4096..=128 * 1024).contains(&area) || trimmed.len() >= super::MAX_REPAIRS {
+    if trimmed.len() >= super::MAX_REPAIRS || super::area(trimmed) < 4096 {
         return None;
     }
     let mut pieces = Vec::with_capacity(trimmed.len());
@@ -827,9 +885,7 @@ fn split_sparse(
             pieces.push(super::bounds(stride, before, after, &strip)?);
         }
     }
-    // Require room to pay for the extra commands. The caller still
-    // checks the compressed size against the original Progressive bitmap.
-    (pieces.len() <= super::MAX_REPAIRS && super::area(&pieces) * 3 <= area * 2).then_some(pieces)
+    (pieces.len() <= super::MAX_REPAIRS).then_some(pieces)
 }
 
 pub(crate) fn after_copies(
@@ -1079,6 +1135,57 @@ mod tests {
         // Even a compressible update must respect the comparison limit.
         runs[0].width = 1152;
         assert!(check(&new, &runs, &copies).is_empty());
+    }
+
+    #[test]
+    fn a_joined_outline_still_excludes_its_unchanged_interior() {
+        const W: usize = 80;
+        const H: usize = 1600;
+        let before = vec![0; W * H * 4];
+        let mut after = before.clone();
+        for (i, p) in after.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if i % W == 0 || i % W == W - 1 || i / W == 0 || i / W == H - 1 {
+                p[0] = 255;
+            }
+        }
+        // Simulate the remaining horizontal runs after a scroll elsewhere.
+        let runs: Vec<_> = (0..H as u16)
+            .step_by(64)
+            .map(|y| super::RfxRectangle {
+                x: 0,
+                y,
+                width: W as u16,
+                height: 64,
+            })
+            .collect();
+        let pieces = super::repairs(W * 4, &before, &after, &runs, true);
+        assert_eq!(pieces.len(), 4);
+        assert_eq!(super::super::area(&pieces) as usize, 2 * W + 2 * (H - 2));
+    }
+
+    #[test]
+    fn fragmented_repairs_obey_both_the_scan_and_command_limits() {
+        let limit = super::super::MAX_LARGE_REPAIRS;
+        let height = limit * 2 + 1;
+        let before = vec![0; height * 4];
+        let after = vec![255; height * 4];
+        let rows: Vec<_> = (0..height as u16)
+            .map(|y| super::RfxRectangle {
+                x: 0,
+                y,
+                width: 1,
+                height: 1,
+            })
+            .collect();
+        let plan = |runs: &[_], copied| super::repairs(4, &before, &after, runs, copied);
+        let joined = plan(&rows[..2 * limit], true);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(usize::from(joined[0].height), 2 * limit);
+        assert!(plan(&rows[..2 * limit], false).is_empty());
+        assert!(plan(&rows, true).is_empty());
+        let separated: Vec<_> = rows.into_iter().step_by(2).collect();
+        assert_eq!(plan(&separated[..limit], true).len(), limit);
+        assert!(plan(&separated, true).is_empty());
     }
 
     #[test]

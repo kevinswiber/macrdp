@@ -634,6 +634,88 @@ mod tests {
     }
 
     #[test]
+    fn a_scroll_beside_thin_borders_repairs_the_edges_without_the_interiors() {
+        const W: usize = 1280;
+        const H: usize = 768;
+        let mut old = trial_bitmap(W * H * 4);
+        for pixel in old.as_chunks_mut::<4>().0 {
+            for component in &mut pixel[..3] {
+                *component >>= 3;
+            }
+            pixel[3] = 255;
+        }
+        // The gap between the scroll and the first border is smaller
+        // than a tile. Their bottom edges share a residual run.
+        for (y, row) in old.as_chunks_mut::<{ W * 4 }>().0.iter_mut().enumerate() {
+            for p in row[..624 * 4].as_chunks_mut::<4>().0 {
+                p.copy_from_slice(&[31, y as u8, (y >> 8) as u8, 255]);
+            }
+        }
+        let mut next = old.clone();
+        for y in 0..H - 7 {
+            let start = y * W * 4;
+            let src = start + 7 * W * 4;
+            next[start..start + 624 * 4].copy_from_slice(&old[src..src + 624 * 4]);
+        }
+        // Each two-pixel edge crosses many tile rows on a detailed desktop.
+        for left in [638, 1000] {
+            for y in 17..751 {
+                for x in left..left + 208 {
+                    if !(19..749).contains(&y) || x < left + 2 || x >= left + 206 {
+                        let i = (y * W + x) * 4;
+                        next[i..i + 4].copy_from_slice(&[64, 170, 225, 255]);
+                    }
+                }
+            }
+        }
+        let dims = (W as u16, H as u16);
+        let update = crate::progressive::encode_update(
+            dims.0,
+            dims.1,
+            &next,
+            Some(&old),
+            1,
+            Some(Default::default()),
+        )
+        .unwrap();
+        assert!(!update.copies.is_empty());
+        let mut actual = crate::progressive::after_copies(W * 4, &old, &old, &update.copies);
+        let mut body = Body::prepare(0, update).unwrap();
+        let before = body.bytes();
+        let count = body.prefer_repairs(0, dims, &next, 250);
+        assert!(count > 0 && count <= crate::progressive::MAX_LARGE_REPAIRS);
+        assert!(body.bytes() < before / 10);
+        let mut client = Decompressor::new();
+        let mut raw = Vec::new();
+        for command in &body.commands {
+            raw.clear();
+            client
+                .decompress(&encode_vec(&**command).unwrap(), &mut raw)
+                .unwrap();
+        }
+        let mut cursor = ironrdp_core::ReadCursor::new(&raw);
+        let mut decoder = ironrdp_graphics::clearcodec::ClearCodecDecoder::new();
+        for i in 0..count {
+            let GfxPdu::WireToSurface1(pdu) = ironrdp_core::decode_cursor(&mut cursor).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(pdu.bitmap_data[1], 250u8.wrapping_add(i as u8));
+            let r = pdu.destination_rectangle;
+            let width = r.right - r.left;
+            let decoded = decoder
+                .decode(&pdu.bitmap_data, width, r.bottom - r.top)
+                .unwrap();
+            for (y, line) in (r.top..r.bottom).zip(decoded.chunks_exact(usize::from(width) * 4)) {
+                let start = (usize::from(y) * W + usize::from(r.left)) * 4;
+                actual[start..start + line.len()].copy_from_slice(line);
+            }
+        }
+        assert!(cursor.is_empty());
+        assert!(actual == next);
+    }
+
+    #[test]
     fn sparse_repairs_keep_copy_order_and_wrap_after_the_last_sent_bitmap() {
         use ironrdp_pdu::codecs::rfx::RfxRectangle;
         let rects = vec![
