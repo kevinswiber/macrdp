@@ -439,8 +439,12 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   without copies costing at least 48 KiB can use
                           #   a lossless ClearCodec batch with ZGFX. A gap of
                           #   at least 128 unchanged rows can split the paint
-                          #   into up to three rectangles. They share a total
-                          #   limit of two million pixels on desktops of up to
+                          #   into up to three rectangles. If there are fewer
+                          #   than three, the largest can split once more at
+                          #   its widest gap of 128 or more unchanged columns.
+                          #   This requires a width of at least 256 pixels and
+                          #   an area of at least 131,072 pixels. All rectangles
+                          #   share a two-million-pixel limit on desktops of up to
                           #   four million pixels and 4096 pixels per side.
                           #   The batch must save at least 20% over Progressive.
                           #   Highly detailed images can skip the comparison.

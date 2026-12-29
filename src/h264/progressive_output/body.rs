@@ -108,7 +108,81 @@ fn redraw_regions(w: u16, h: u16, before: &[u8], after: &[u8]) -> Vec<RfxRectang
             height: r.bottom - r.top,
         });
     }
+    // Keep the row splits. Only consider a further
+    // side-by-side split in the largest remaining paint.
+    if regions.len() < 3 {
+        let largest = regions
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, r)| u32::from(r.width) * u32::from(r.height));
+        if let Some((i, r)) = largest {
+            if let Some((left, right)) = split_columns(stride, before, after, r) {
+                regions[i] = left;
+                regions.insert(i + 1, right);
+            }
+        }
+    }
     regions
+}
+
+// Probe complete 64-pixel columns. A single different byte anywhere
+// in the column rules it out, usually in the first few rows. Tighten
+// both sides against the same represented images before accepting.
+fn split_columns(
+    stride: usize,
+    before: &[u8],
+    after: &[u8],
+    r: &RfxRectangle,
+) -> Option<(RfxRectangle, RfxRectangle)> {
+    if r.width < 256 || u32::from(r.width) * u32::from(r.height) < 128 * 1024 {
+        return None;
+    }
+    let trim = |x, width| {
+        crate::progressive::bounds(
+            stride,
+            before,
+            after,
+            &RfxRectangle {
+                x,
+                width,
+                ..r.clone()
+            },
+        )
+    };
+    // Every gap of 128 pixels contains at least one full 64-pixel
+    // column. The first and last columns contain damage by construction.
+    let end = r.x + r.width;
+    let mut previous = r.x;
+    let mut widest = 0;
+    let mut split = None;
+    for x in (r.x + 64..end).step_by(64) {
+        let width = (end - x).min(64);
+        let clean = (r.y..r.y + r.height).all(|y| {
+            let start = usize::from(y) * stride + usize::from(x) * 4;
+            let row = start..start + usize::from(width) * 4;
+            before[row.clone()] == after[row]
+        });
+        if clean {
+            continue;
+        }
+        if x > previous + 64 {
+            // Include the untouched margins of the two adjacent dirty
+            // columns. Aligned probes alone can miss an off-grid gap.
+            let a = trim(previous, 64)?;
+            let b = trim(x, width)?;
+            let gap = b.x - (a.x + a.width);
+            if gap >= 128 && gap > widest {
+                widest = gap;
+                split = Some((previous + 64, x));
+            }
+        }
+        previous = x;
+    }
+    let (left_end, right_start) = split?;
+    Some((
+        trim(r.x, left_end - r.x)?,
+        trim(right_start, end - right_start)?,
+    ))
 }
 
 impl Body {
@@ -907,6 +981,109 @@ mod tests {
         );
         assert_eq!(commands(&body), original);
         assert!(represented.as_ref() == Some(&after));
+    }
+
+    #[test]
+    fn side_by_side_redraw_skips_an_unchanged_window_and_replays_both_edges() {
+        const W: usize = 2189;
+        const H: usize = 1029;
+        // The union is over the pixel limit. Damage at the right edge
+        // shares rows with a large window on the left.
+        let mut old = trial_bitmap(W * H * 4);
+        for p in old.as_chunks_mut::<4>().0 {
+            p[3] = 255;
+        }
+        let mut frame = old.clone();
+        for line in frame.as_chunks_mut::<{ W * 4 }>().0 {
+            line[..1023 * 4]
+                .as_chunks_mut::<4>()
+                .0
+                .fill([27, 40, 82, 255]);
+        }
+        for y in 470..486 {
+            frame[(y * W + W - 32) * 4..(y + 1) * W * 4].fill(255);
+        }
+        let mut body = Body::prepare(
+            4,
+            Update {
+                bitmap: Some(trial_bitmap(140_000)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dims = (W as u16, H as u16);
+        let n = body.prefer_lossless(4, dims, &frame, Some(&old), 255, &mut None);
+        assert_eq!(n, 2);
+        let mut raw = Vec::new();
+        Decompressor::new()
+            .decompress(&encode_vec(&*body.commands[0]).unwrap(), &mut raw)
+            .unwrap();
+        let mut cursor = ironrdp_core::ReadCursor::new(&raw);
+        let mut decoder = ironrdp_graphics::clearcodec::ClearCodecDecoder::new();
+        let mut replay = old;
+        for (i, edges) in [
+            (0, 0, 1023, H as u16),
+            ((W - 32) as u16, 470, W as u16, 486),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let GfxPdu::WireToSurface1(pdu) = ironrdp_core::decode_cursor(&mut cursor).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(pdu.bitmap_data[1], 255u8.wrapping_add(i as u8));
+            let r = pdu.destination_rectangle;
+            assert_eq!((r.left, r.top, r.right, r.bottom), edges);
+            let width = r.right - r.left;
+            let decoded = decoder
+                .decode(&pdu.bitmap_data, width, r.bottom - r.top)
+                .unwrap();
+            for (y, line) in decoded.chunks_exact(usize::from(width) * 4).enumerate() {
+                let start = ((usize::from(r.top) + y) * W + usize::from(r.left)) * 4;
+                replay[start..start + line.len()].copy_from_slice(line);
+            }
+        }
+        assert!(cursor.is_empty());
+        assert!(replay == frame);
+    }
+
+    #[test]
+    fn unaligned_column_gap_wins_over_an_equal_number_of_clean_probes() {
+        let before = vec![0; 1024 * 128 * 4];
+        let mut after = vec![1; before.len()];
+        for row in after.as_chunks_mut::<4096>().0 {
+            row[64 * 4..128 * 4].fill(0);
+            row[129 * 4..257 * 4].fill(0);
+        }
+        let split = redraw_regions(1024, 128, &before, &after);
+        assert_eq!(split.len(), 2);
+        assert_eq!((split[0].width, split[1].x), (129, 257));
+        after[256 * 4] = 1;
+        assert_eq!(redraw_regions(1024, 128, &before, &after).len(), 1);
+    }
+
+    #[test]
+    fn column_split_checks_the_last_row_and_keeps_the_three_region_limit() {
+        let before = vec![0; 1024 * 1024 * 4];
+        let mut after = before.clone();
+        for y in 256..768 {
+            for x in [0, 1023] {
+                after[(y * 1024 + x) * 4] = 1;
+            }
+        }
+        let regions = || redraw_regions(1024, 1024, &before, &after);
+        assert_eq!(regions().len(), 2);
+        // Only the last row of the paint bridges the whole gap.
+        after[767 * 4096..768 * 4096].fill(1);
+        assert_eq!(redraw_regions(1024, 1024, &before, &after).len(), 1);
+        after[767 * 4096 + 4..768 * 4096 - 4].fill(0);
+        after[0] = 1;
+        assert_eq!(redraw_regions(1024, 1024, &before, &after).len(), 3);
+        after[1024 * 4096 - 1] = 1;
+        let regions = redraw_regions(1024, 1024, &before, &after);
+        assert_eq!(regions.len(), 3);
+        assert_eq!(regions[1].width, 1024);
     }
 
     #[test]

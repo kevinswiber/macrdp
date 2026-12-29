@@ -182,6 +182,9 @@ src/h264.rs       EGFX video pipeline (default on, off with --no-h264).
                   tiles and lossless ClearCodec repairs with motion enabled.
                   When strips miss, group distant changes into up to three
                   lossless rectangles under one shared redraw budget.
+                  Separate changes across clean rows first. If a slot
+                  remains, try splitting the largest rectangle at its
+                  widest gap of at least 128 unchanged columns.
                   body/compress.rs  Bound ZGFX searches to one graphics
                   payload so dropping a frame cannot invalidate later data.
 src/progressive.rs  Encode changed 64×64 tiles as RemoteFX Progressive.
