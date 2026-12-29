@@ -892,38 +892,72 @@ fn split_columns(
     (pieces.len() <= super::MAX_REPAIRS).then_some(pieces)
 }
 
-// If all copy destinations already equal the capture and none touch a
-// residual, the last capture plus those copies and repairs is the new
-// capture. This shortcut requires a pristine previous capture. Any
-// retained approximation must still be tracked across future updates.
-pub(super) fn exact_copies(
+// A vertically trimmed copy can include the entire area about to be
+// repainted. With a pristine source, verify every copied row outside
+// those repairs. Leave partial overlaps and rounded pixels to reference().
+pub(super) fn exact_repairs(
     stride: usize,
-    source: &[u8],
+    old: &[u8],
     new: &[u8],
+    source: &[u8],
     copies: &[SurfaceToSurfacePdu],
     residual: &[RfxRectangle],
-) -> bool {
+) -> Option<Vec<RfxRectangle>> {
     if new.len() > MAX_REFERENCE_BYTES {
-        return false;
+        return None;
     }
-    copies.iter().all(|c| {
+    let mut overlaps = [None; 2 * super::MAX_LARGE_REPAIRS];
+    for c in copies {
         let r = &c.source_rectangle;
         let p = &c.destination_points[0];
         let w = r.right - r.left;
         let h = r.bottom - r.top;
-        if residual
-            .iter()
-            .any(|q| q.x < p.x + w && p.x < q.x + q.width && q.y < p.y + h && p.y < q.y + q.height)
-        {
-            return false;
+        let mut skip = 0..0;
+        for (i, q) in residual.iter().enumerate() {
+            if q.x < p.x + w && p.x < q.x + q.width && q.y < p.y + h && p.y < q.y + q.height {
+                if residual.len() > overlaps.len()
+                    || !skip.is_empty()
+                    || q.x != p.x
+                    || q.width != w
+                    || q.y < p.y
+                    || q.y + q.height > p.y + h
+                {
+                    return None;
+                }
+                skip = q.y - p.y..q.y - p.y + q.height;
+                if overlaps[i].replace((r.top + skip.start, r.left)).is_some() {
+                    return None;
+                }
+            }
         }
         let n = usize::from(w) * 4;
-        (0..h).all(|row| {
+        for row in (0..skip.start).chain(skip.end..h) {
             let a = usize::from(r.top + row) * stride + usize::from(r.left) * 4;
             let b = usize::from(p.y + row) * stride + usize::from(p.x) * 4;
-            source[a..a + n] == new[b..b + n]
-        })
-    })
+            if source[a..a + n] != new[b..b + n] {
+                return None;
+            }
+        }
+    }
+    if overlaps.iter().all(Option::is_none) {
+        return Some(repairs(stride, old, new, residual, true));
+    }
+    if super::area(residual) > 128 * 1024 {
+        return None;
+    }
+    // The repair planner only compares pixels inside these runs. Preserve
+    // the desktop stride and block size but populate just those pixels.
+    let mut view = vec![0; old.len()];
+    for (i, q) in residual.iter().enumerate() {
+        let (src, top, left) = overlaps[i].map_or((old, q.y, q.x), |(y, x)| (source, y, x));
+        let n = usize::from(q.width) * 4;
+        for row in 0..q.height {
+            let a = usize::from(top + row) * stride + usize::from(left) * 4;
+            let b = usize::from(q.y + row) * stride + usize::from(q.x) * 4;
+            view[b..b + n].copy_from_slice(&src[a..a + n]);
+        }
+    }
+    Some(repairs(stride, &view, new, residual, true))
 }
 
 pub(crate) fn after_copies(
@@ -1118,7 +1152,7 @@ mod tests {
         let mut dirty = super::super::damage_rects(W, W, &new, Some(&old), 2).unwrap();
         let copies = super::split(0, 0, W, super::Shift::Scroll(64), &old, &new, &mut dirty);
         assert!(!copies.is_empty());
-        assert!(super::exact_copies(STRIDE, &old, &new, &copies, &dirty));
+        let exact = super::exact_repairs(STRIDE, &old, &new, &old, &copies, &dirty).unwrap();
         let (represented, repairs) = super::reference(STRIDE, &old, &new, &old, &copies, &dirty);
         assert!(represented.is_none());
         assert_eq!(
@@ -1130,7 +1164,104 @@ mod tests {
                 height: 1
             }]
         );
-        assert_eq!(super::repairs(STRIDE, &old, &new, &dirty, true), repairs);
+        assert_eq!(exact, repairs);
+    }
+
+    #[test]
+    fn trimmed_scroll_uses_copied_and_stationary_sources_in_the_same_repair() {
+        const STRIDE: usize = 128 * 4;
+        let old: Vec<u8> = (0..96u8).flat_map(|y| [y; STRIDE]).collect();
+        let mut copy = crate::progressive::screen_copy(0, 0, 64, 48);
+        copy.source_rectangle.left = 64;
+        copy.source_rectangle.right = 128;
+        copy.source_rectangle.top = 16;
+        copy.source_rectangle.bottom = 64;
+        let copies = [copy];
+        let mut new = super::after_copies(STRIDE, &old, &old, &copies);
+        // A stationary pixel inside the move must still be repainted.
+        new[17 * STRIDE + 4] = old[17 * STRIDE + 4];
+        new[17 * STRIDE + 70 * 4] ^= 0xff;
+        let mut runs = [
+            super::RfxRectangle {
+                x: 0,
+                y: 12,
+                width: 64,
+                height: 16,
+            },
+            super::RfxRectangle {
+                x: 64,
+                y: 12,
+                width: 64,
+                height: 16,
+            },
+        ];
+        let plan = |pixels: &[u8], runs: &[_]| {
+            super::exact_repairs(STRIDE, &old, pixels, &old, &copies, runs)
+        };
+        let (represented, expected) = super::reference(STRIDE, &old, &new, &old, &copies, &runs);
+        assert!(represented.is_none());
+        assert_eq!(expected.len(), 2);
+        assert_eq!(plan(&new, &runs).unwrap(), expected);
+        runs[0].width -= 1;
+        assert!(plan(&new, &runs).is_none());
+        runs[0].width += 1;
+        // Even a one-level difference just outside the strip must be retained.
+        for row in [11, 28] {
+            new[row * STRIDE] ^= 1;
+            assert!(plan(&new, &runs).is_none());
+            new[row * STRIDE] ^= 1;
+        }
+    }
+
+    #[test]
+    fn sparse_scroll_strips_match_full_reconstruction_at_nonzero_offsets() {
+        const STRIDE: usize = 448 * 4;
+        let old: Vec<u8> = (0..192u8)
+            .flat_map(|y| (0..448).flat_map(move |x| [x as u8, y, (x >> 8) as u8, 255]))
+            .collect();
+        let mut copy = crate::progressive::screen_copy(0, 0, 320, 96);
+        copy.source_rectangle.left = 64;
+        copy.source_rectangle.right = 384;
+        copy.destination_points[0].x = 32;
+        copy.destination_points[0].y = 32;
+        let copies = [copy];
+        let mut new = super::after_copies(STRIDE, &old, &old, &copies);
+        let run = super::RfxRectangle {
+            x: 32,
+            y: 48,
+            width: 320,
+            height: 64,
+        };
+        // Both rows span the width. Only the strip scan can omit the gap.
+        for row in [48, 111] {
+            for x in 32..352 {
+                new[row * STRIDE + x * 4] ^= 1;
+            }
+        }
+        let runs = [run];
+        let (represented, expected) = super::reference(STRIDE, &old, &new, &old, &copies, &runs);
+        assert!(represented.is_none());
+        assert_eq!(expected.len(), 2);
+        assert!(expected.iter().all(|r| r.height == 1 && r.width == 320));
+        assert_eq!(
+            super::exact_repairs(STRIDE, &old, &new, &old, &copies, &runs),
+            Some(expected)
+        );
+
+        // Fragmentation alone should not force a full reference rebuild.
+        let clean = super::after_copies(STRIDE, &old, &old, &copies);
+        let fragments: Vec<_> = (0..65)
+            .map(|x| super::RfxRectangle {
+                x,
+                y: 150,
+                width: 1,
+                height: 1,
+            })
+            .collect();
+        assert_eq!(
+            super::exact_repairs(STRIDE, &old, &clean, &old, &copies, &fragments),
+            Some(Vec::new())
+        );
     }
 
     #[test]

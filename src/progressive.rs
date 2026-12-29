@@ -493,12 +493,15 @@ pub(crate) fn encode_update(
                     }
                 }
                 rects = best;
-                let copied = !copies.is_empty();
-                let exact = source.is_none()
-                    && (!copied
-                        || motion::exact_copies(stride, copy_source, bgra, &copies, &rects));
-                if exact {
-                    repairs = motion::repairs(stride, old, bgra, &rects, copied);
+                let exact = match (source, copies.is_empty()) {
+                    (Some(_), _) => None,
+                    (None, true) => Some(motion::repairs(stride, old, bgra, &rects, false)),
+                    (None, false) => {
+                        motion::exact_repairs(stride, old, bgra, copy_source, &copies, &rects)
+                    }
+                };
+                if let Some(plan) = exact {
+                    repairs = plan;
                 } else {
                     (represented, repairs) =
                         motion::reference(stride, old, bgra, copy_source, &copies, &rects);
@@ -878,13 +881,15 @@ mod tests {
             height: 2,
         };
         let exact = |pixels: &[u8], r: &RfxRectangle| {
-            motion::exact_copies(
+            motion::exact_repairs(
                 16,
                 &old,
                 pixels,
+                &old,
                 std::slice::from_ref(&copy),
                 std::slice::from_ref(r),
             )
+            .is_some()
         };
         assert!(exact(&new, &repair));
         repair.width += 1;
