@@ -437,11 +437,12 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   consumes one ClearCodec sequence number.
                           #   If the overlay and strip repairs miss, a redraw
                           #   without copies costing at least 48 KiB can use
-                          #   one lossless ClearCodec rectangle with ZGFX.
-                          #   The changed bounds must fit two million pixels
-                          #   on a desktop of up to four million pixels and
-                          #   at most 4096 pixels per side. The rectangle must
-                          #   save at least 20% over the Progressive command.
+                          #   a lossless ClearCodec batch with ZGFX. A gap of
+                          #   at least 128 unchanged rows can split the paint
+                          #   into up to three rectangles. They share a total
+                          #   limit of two million pixels on desktops of up to
+                          #   four million pixels and 4096 pixels per side.
+                          #   The batch must save at least 20% over Progressive.
                           #   Highly detailed images can skip the comparison.
                           #   For a 1x desktop, omitting --virtual-display-hidpi
                           #   also avoids resampling a 2x backing display.

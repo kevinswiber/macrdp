@@ -180,8 +180,8 @@ src/h264.rs       EGFX video pipeline (default on, off with --no-h264).
                   views. Both paths budget 16 MB for saved client pixels.
   h264/progressive_output/body.rs  Batch copies and choose between Progressive
                   tiles and lossless ClearCodec repairs with motion enabled.
-                  When strips miss, size a single lossless redraw by the
-                  changed bounds, including on a larger Retina desktop.
+                  When strips miss, group distant changes into up to three
+                  lossless rectangles under one shared redraw budget.
                   body/compress.rs  Bound ZGFX searches to one graphics
                   payload so dropping a frame cannot invalidate later data.
 src/progressive.rs  Encode changed 64×64 tiles as RemoteFX Progressive.
