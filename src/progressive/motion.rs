@@ -735,6 +735,10 @@ pub(super) fn scan_strips(
         let right = left + usize::from(r.width);
         for y in r.y..r.y + r.height {
             let row = usize::from(y) * stride;
+            let region = row + left * 4..row + right * 4;
+            if before[region.clone()] == after[region] {
+                continue;
+            }
             let mut span = None;
             let mut emit = |(x, end): (usize, usize)| {
                 let x = x as u16;

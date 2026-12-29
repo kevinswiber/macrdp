@@ -171,21 +171,18 @@ pub(crate) fn bounds(
         }
         top = top.min(y as u16);
         bottom = y as u16 + 1;
-        let a = a.as_chunks::<4>().0;
-        let b = b.as_chunks::<4>().0;
-        if let Some(x) = a[start..left]
-            .iter()
-            .zip(&b[start..left])
-            .position(|(p, q)| p != q)
-        {
-            left = start + x;
+        // Most changed rows do not expand either margin. Compare a
+        // margin in bulk before finding the individual changed pixel.
+        let outside = |range: std::ops::Range<usize>| {
+            let a = &a[range.clone()];
+            let b = &b[range];
+            (a != b).then(|| a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0))
+        };
+        if let Some(pixels) = outside(start * 4..left * 4) {
+            left = start + pixels.take_while(|(p, q)| p == q).count();
         }
-        if let Some(x) = a[right..end]
-            .iter()
-            .zip(&b[right..end])
-            .rposition(|(p, q)| p != q)
-        {
-            right += x + 1;
+        if let Some(pixels) = outside(right * 4..end * 4) {
+            right = end - pixels.rev().take_while(|(p, q)| p == q).count();
         }
     }
     (top < bottom).then(|| RfxRectangle {
@@ -679,12 +676,12 @@ fn encode_batches(
     parallel_chunks(jobs, workers, jobs.len() >= 192, run)
 }
 
-static CPUS: std::sync::LazyLock<usize> =
+pub(crate) static CPUS: std::sync::LazyLock<usize> =
     std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(4, usize::from));
 
-// Both passes use the caller for the first chunk. Only large updates need
+// Use the caller for the first chunk. Only large updates need
 // the additional threads to match the encoder's user-initiated QoS.
-fn parallel_chunks<T: Sync, U: Send>(
+pub(crate) fn parallel_chunks<T: Sync, U: Send>(
     jobs: &[T],
     workers: usize,
     interactive: bool,
@@ -789,6 +786,35 @@ fn encode_tile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_bounds_expand_on_either_margin_and_ignore_outside_pixels() {
+        let before = [0; 4 * 10 * 7];
+        let mut after = before;
+        let area = RfxRectangle {
+            x: 1,
+            y: 1,
+            width: 8,
+            height: 5,
+        };
+        let changed = |frame: &[u8]| bounds(40, &before, frame, &area);
+        for (x, y) in [(0, 3), (9, 4), (5, 0), (5, 6)] {
+            after[40 * y + 4 * x] = 1;
+        }
+        assert!(changed(&after).is_none());
+        for (x, y) in [(4, 1), (2, 2), (6, 3), (4, 4), (4, 5)] {
+            after[40 * y + 4 * x + 3] = 1;
+        }
+        assert_eq!(
+            changed(&after),
+            Some(RfxRectangle {
+                x: 2,
+                y: 1,
+                width: 5,
+                height: 5
+            })
+        );
+    }
 
     #[test]
     fn scanning_complete_tile_rows_preserves_clipping_and_order() {

@@ -43,10 +43,7 @@ pub(super) fn clear(data: &[u8]) -> Option<Vec<u8>> {
 
 fn pack(data: &[u8]) -> Vec<u8> {
     debug_assert!(data.len() <= MAX_INPUT);
-    let mut index = Index {
-        heads: vec![0; 1 << 16],
-        links: vec![0; data.len()],
-    };
+    let index = Index::new(data);
     if data.len() <= SEGMENT {
         let bytes = index.segment(data, 0);
         return if bytes.len() < data.len() {
@@ -60,26 +57,31 @@ fn pack(data: &[u8]) -> Vec<u8> {
     out.push(0xe1); // ZGFX_SEGMENTED_MULTIPART
     out.extend_from_slice(&(data.len().div_ceil(SEGMENT) as u16).to_le_bytes());
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    for (i, raw) in data.chunks(SEGMENT).enumerate() {
-        let start = i * SEGMENT;
-        let bytes = index.segment(&data[..start + raw.len()], start);
-        let (flags, body) = if bytes.len() < raw.len() {
-            (COMPRESSED, bytes.as_slice())
-        } else {
-            (RAW, raw)
-        };
-        // The segment size includes its flags byte.
-        out.extend_from_slice(&(1 + body.len() as u32).to_le_bytes());
-        out.push(flags);
-        out.extend_from_slice(body);
+    // Every segment reads the same immutable history. Only the final
+    // assembly has to observe wire order. Fall back to the serial loop
+    // if a worker fails before the result is published.
+    let starts: Vec<_> = (0..data.len()).step_by(SEGMENT).collect();
+    let workers = crate::progressive::CPUS.saturating_sub(4).clamp(1, 6);
+    if workers > 1 {
+        let parts = crate::progressive::parallel_chunks(&starts, workers, true, |chunk| {
+            let mut bytes = Vec::new();
+            index.write_segments(data, chunk, &mut bytes);
+            Ok(bytes)
+        });
+        if let Ok(parts) = parts {
+            for part in parts {
+                out.extend_from_slice(&part);
+            }
+            return out;
+        }
     }
+    index.write_segments(data, &starts, &mut out);
     out
 }
 
 // Each list is newest first. Positions are one-based so zero is empty.
 // A hash collision only costs a comparison. Always verify all four bytes.
 struct Index {
-    heads: Vec<u32>,
     links: Vec<u32>,
 }
 
@@ -96,12 +98,50 @@ fn key(data: &[u8], at: usize) -> usize {
 }
 
 impl Index {
-    fn best(&self, data: &[u8], at: usize) -> Match {
+    // Every consumed position is indexed, even inside a match or a raw
+    // segment. Four-byte keys may not straddle the segment boundary.
+    fn new(data: &[u8]) -> Self {
+        let mut heads = vec![0; 1 << 16];
+        let mut links = Vec::with_capacity(data.len());
+        for chunk in data.chunks(SEGMENT) {
+            for pos in 0..chunk.len().saturating_sub(3) {
+                let head = &mut heads[key(chunk, pos)];
+                links.push(*head);
+                *head = links.len() as u32;
+            }
+            links.extend(std::iter::repeat_n(0, chunk.len().min(3)));
+        }
+        Self { links }
+    }
+
+    fn write_segments(&self, data: &[u8], starts: &[usize], out: &mut Vec<u8>) {
+        for &start in starts {
+            let end = (start + SEGMENT).min(data.len());
+            let raw = &data[start..end];
+            let bytes = self.segment(&data[..end], start);
+            let (flags, body) = if bytes.len() < raw.len() {
+                (COMPRESSED, bytes.as_slice())
+            } else {
+                (RAW, raw)
+            };
+            // The segment size includes its flags byte.
+            out.extend_from_slice(&(1 + body.len() as u32).to_le_bytes());
+            out.push(flags);
+            out.extend_from_slice(body);
+        }
+    }
+
+    fn best(&self, data: &[u8], at: usize, lookahead: bool) -> Match {
         let mut best = Match::default();
         if at + 4 > data.len() {
             return best;
         }
-        let mut entry = self.heads[key(data, at)];
+        let mut entry = self.links[at];
+        // Lazy matching runs before the preceding byte is indexed. Skip it
+        // before charging the twelve comparisons, including on a hash collision.
+        if lookahead && entry != 0 && entry as usize == at {
+            entry = self.links[at - 1];
+        }
         for _ in 0..12 {
             if entry == 0 {
                 break;
@@ -141,17 +181,17 @@ impl Index {
         best
     }
 
-    fn segment(&mut self, data: &[u8], start: usize) -> Vec<u8> {
+    fn segment(&self, data: &[u8], start: usize) -> Vec<u8> {
         let mut bits = Bits {
             bytes: Vec::with_capacity(data.len() - start),
             ..Bits::default()
         };
         let mut at = start;
         while at < data.len() {
-            let found = self.best(data, at);
+            let found = self.best(data, at, false);
             // Spend a literal to avoid hiding a better match one byte later.
             let take = found.len >= 4
-                && (found.len > 16 || self.best(data, at + 1).gain <= found.gain + 5);
+                && (found.len > 16 || self.best(data, at + 1, true).gain <= found.gain + 5);
             let next = if take {
                 bits.put(distance_code(found.distance));
                 let n = found.len as u32;
@@ -163,11 +203,6 @@ impl Index {
                 bits.put(literal_code(data[at]));
                 at + 1
             };
-            for pos in at..next.min(data.len().saturating_sub(3)) {
-                let slot = &mut self.heads[key(data, pos)];
-                self.links[pos] = *slot;
-                *slot = pos as u32 + 1;
-            }
             at = next;
         }
         bits.finish()
@@ -256,6 +291,25 @@ mod tests {
     }
 
     #[test]
+    fn lazy_match_ignores_the_byte_being_considered() {
+        let data = b"AAAABAAAAAAAAAAAAAAAAA";
+        let index = Index::new(data);
+        let lazy = index.best(data, 6, true);
+        assert_eq!((lazy.distance, lazy.len), (6, 4));
+        let direct = index.best(data, 6, false);
+        assert_eq!((direct.distance, direct.len), (1, data.len() - 6));
+    }
+
+    #[test]
+    fn four_byte_keys_never_straddle_a_segment_boundary() {
+        let mut data = vec![0; SEGMENT - 3];
+        data.extend_from_slice(b"AAAAAAAA");
+        let index = Index::new(&data);
+        assert_eq!(index.best(&data, SEGMENT, false).len, 0);
+        assert_eq!(index.best(&data, SEGMENT + 1, false).distance, 1);
+    }
+
+    #[test]
     fn literals_and_every_padding_width() {
         let mut client = Decompressor::new();
         for extra in 0..8 {
@@ -335,6 +389,20 @@ mod tests {
                 assert!(packed.len() < n / 2);
             }
         }
+    }
+
+    #[test]
+    fn multipart_payload_matches_sequential_segment_order() {
+        let mut data = noise(SEGMENT);
+        data.extend_from_within(..);
+        data.extend_from_within(..);
+        data.extend_from_slice(b"AAAABAAAAAAAAAAAAAAAAA");
+        let starts: Vec<_> = (0..data.len()).step_by(SEGMENT).collect();
+        let mut expected = Vec::new();
+        Index::new(&data).write_segments(&data, &starts, &mut expected);
+        let packed = pack(&data);
+        assert_eq!(&packed[7..], expected);
+        decode(&mut Decompressor::new(), &packed, &data);
     }
 
     #[test]
