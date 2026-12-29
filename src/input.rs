@@ -1284,10 +1284,14 @@ mod keystate;
 // runs on demand.
 #[cfg(target_os = "macos")]
 pub(crate) use macos::gather_windows_onto_display;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::return_windows::install as install_window_return;
 
 #[cfg(target_os = "macos")]
 mod macos {
     pub(super) mod direct_touch;
+    mod focused_window;
+    pub(super) mod return_windows;
     use std::collections::HashSet;
     use std::process::Command;
     use std::time::{Duration, Instant};
@@ -1758,12 +1762,22 @@ mod macos {
         /// most a quarter second before self-correcting.
         const BOUNDS_CACHE_TTL: Duration = Duration::from_millis(250);
 
+        // Fast connect can open input channels before the display exists.
+        // Don't send a click to the Mac or cache an invalid rectangle.
+        fn awaiting_display(&self) -> bool {
+            use crate::virtual_display::{current_id, SESSION_ID};
+            self.target_display_id == Some(SESSION_ID) && current_id(SESSION_ID) == SESSION_ID
+        }
+
         /// Current global-coord bounds of the target display. Re-queried
         /// through a short TTL cache so a layout change since this handler
         /// was built (vd moving to (0,0) when --detach-primary disables the
         /// built-in panel) doesn't leave us posting to a stale rectangle,
         /// without paying a CG display lookup on every mouse move.
         fn target_bounds(&mut self) -> (f64, f64, f64, f64) {
+            if self.awaiting_display() {
+                return (0., 0., 0., 0.);
+            }
             if let Some(b) = self.cached_bounds {
                 if self.bounds_cached_at.elapsed() < Self::BOUNDS_CACHE_TTL {
                     return b;
@@ -2643,6 +2657,9 @@ mod macos {
             mark_input_activity();
             self.resync_modifiers_if_stale();
             self.cancel_touch();
+            if self.awaiting_display() {
+                return;
+            }
             match event {
                 MouseEvent::Move { x, y } => self.move_to(x, y, desktop_w, desktop_h, letterbox),
                 // A button event carries the pointer position: apply it first, or a
@@ -4059,8 +4076,11 @@ mod macos {
     /// its AX calls took (up to 1 s each since #401, and Cmd+` makes several).
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum AxAction {
+        BringWindow(focused_window::Request),
         /// Cmd+` / Cmd+Shift+` (or Option with `--alt-backtick-switch`).
-        CycleWindows { reverse: bool },
+        CycleWindows {
+            reverse: bool,
+        },
         /// Cmd+Space (or Option+Space with `--alt-space-spotlight`).
         Spotlight,
     }
@@ -4121,6 +4141,7 @@ mod macos {
 
     fn run_ax_action(action: AxAction) {
         match action {
+            AxAction::BringWindow(request) => request.run(),
             AxAction::CycleWindows { reverse } => {
                 ax_cycle_windows_of_front(reverse);
             }

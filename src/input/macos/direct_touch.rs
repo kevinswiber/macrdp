@@ -42,6 +42,7 @@ pub(super) struct Session {
     coast: Option<Arc<()>>,
     seen_input: bool,
     seen_pan: bool,
+    seen_pair: bool,
 }
 
 impl Channel {
@@ -65,6 +66,7 @@ impl RdpeiHandler for Channel {
                 coast: None,
                 seen_input: false,
                 seen_pan: false,
+                seen_pair: false,
             }));
         });
         tracing::info!(contacts = pdu.max_touch_contacts, version = ?pdu.protocol_version, "RDPEI touch channel ready");
@@ -76,7 +78,7 @@ impl RdpeiHandler for Channel {
         }
         autoreleasepool(|_| {
             let mut inner = lock_inner(&self.input.inner);
-            if !self.owns(&inner) {
+            if !self.owns(&inner) || inner.awaiting_display() {
                 return;
             }
             mark_input_activity();
@@ -113,6 +115,10 @@ impl RdpeiHandler for Channel {
                 }
                 session.coast = None;
                 let action = session.gesture.frame(frame, display, time);
+                if !session.seen_pair && session.gesture.paired() {
+                    tracing::info!("RDPEI received first pair of contacts");
+                    session.seen_pair = true;
+                }
                 match action {
                     Action::None => (),
                     Action::Click { at, right } => {
@@ -134,6 +140,15 @@ impl RdpeiHandler for Channel {
                     }
                     Action::Drag(to) => inner.post_move(to.0, to.1),
                     Action::Release => inner.button(CGMouseButton::Left, false),
+                    Action::BringWindow => {
+                        tracing::info!("RDPEI recognized top tap");
+                        if let Some(id) = inner.target_display_id.filter(|_| !inner.mods.any_held())
+                        {
+                            super::focused_window::request(id, display.bounds);
+                        } else {
+                            tracing::info!("RDPEI skipped window move without a virtual display or with a modifier held");
+                        }
+                    }
                     Action::RevealDock((x, y)) => {
                         // Only hover on the virtual display. Its edge may have
                         // moved during a rotation inside the bounds cache TTL.

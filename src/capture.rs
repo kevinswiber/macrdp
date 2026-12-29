@@ -418,6 +418,8 @@ impl SharedDesktopSize {
 /// attach them as soon as the last client disconnects.
 #[derive(Clone, Default)]
 pub struct SessionTracker {
+    /// Reserve display setup and release against the same overlay lock.
+    pub session_scoped: bool,
     /// Read leases span overlay work, including pending disconnect locks.
     pub overlay_work: Arc<tokio::sync::RwLock<()>>,
     pub count: Arc<AtomicUsize>,
@@ -436,6 +438,24 @@ pub struct SessionTracker {
 const REACTIVATION_HOLD_MAX: Duration = Duration::from_secs(15);
 
 impl SessionTracker {
+    pub fn new(session_scoped: bool) -> Self {
+        Self {
+            session_scoped,
+            ..Self::default()
+        }
+    }
+
+    // A queued writer could block the read lease needed to finish a
+    // reconnect. Retry later if capture or layout work is still active.
+    #[cfg(target_os = "macos")]
+    pub fn try_idle(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.overlay_work
+            .clone()
+            .try_write_owned()
+            .ok()
+            .filter(|_| self.count.load(Ordering::SeqCst) == 0)
+    }
+
     /// Keeps the session counted across a reactivation macrdp triggered: the
     /// old display stream ends before the new one starts, and a multi-monitor
     /// re-layout takes 2-4 s in between (re-moding and arranging displays),
@@ -1239,6 +1259,12 @@ impl RdpServerDisplay for CaptureDisplay {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = layout;
         }
+        // Acquire before spawning. If the peer leaves during slow deferred
+        // setup, teardown must still wait for it to finish attaching.
+        let setup_lease = match self.session_tracker.as_ref() {
+            Some(t) if t.session_scoped => Some(t.overlay_work.clone().read_owned().await),
+            _ => None,
+        };
         let Some(deferred) = self.deferred_setup.clone() else {
             return self
                 .setup_updates()
@@ -1257,6 +1283,7 @@ impl RdpServerDisplay for CaptureDisplay {
         let mut this = self.clone();
         let disconnect = Arc::clone(&deferred.disconnect);
         let task = tokio::spawn(async move {
+            let _setup_lease = setup_lease;
             let _turn = Arc::clone(&deferred.turn).lock_owned().await;
             let audio_before = crate::AUDIO_STREAM_BUILDS.load(Ordering::Relaxed);
             let result = this.setup_updates().await;
@@ -1836,6 +1863,23 @@ impl CaptureDisplay {
         })
         .await
         .ok();
+        // Only an authenticated session that passed the permission check
+        // can attach a display. Propagate failure before choosing an SCK source.
+        #[cfg(target_os = "macos")]
+        if self
+            .session_tracker
+            .as_ref()
+            .is_some_and(|t| t.session_scoped)
+        {
+            let mut vd = self
+                .virtual_display
+                .as_ref()
+                .expect("session virtual display")
+                .lock()
+                .expect("virtual display mutex poisoned");
+            vd.attach_if_parked(self.desktop_size.get(), self.vd_hidpi.ui_scale())?;
+            self.screen_size_pts = vd.size_pts();
+        }
         // `sync_virtual_display` is a sync block (no awaits) so the display
         // mutex guard never lives across an await point (Send bound on the
         // returned future).

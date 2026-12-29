@@ -132,6 +132,9 @@ Useful CLI flags (see `src/main.rs::Args` for the full set):
                           #   to scroll, tap to click, hold then move to drag.
                           #   With --virtual-display, a two-finger tap near
                           #   the bottom moves the pointer to the Dock edge.
+                          #   On a secondary virtual display, tap with two
+                          #   fingers near the top to bring the focused window
+                          #   onto that display without resizing it.
                           #   Off by default. DIRECT_TOUCH=1. Incompatible with
                           #   --multi-monitor. See docs/features.md for gestures.
 --reverse-scroll          # Reverse the mouse-wheel direction (both axes) for the
@@ -249,6 +252,15 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   Env: MACRDP_SHIELD_HELPER (path override, debug
                           #   builds only; release builds use the bundled
                           #   helper). macOS-only.
+--session-virtual-display # Create the screen during session setup. After
+                          #   disconnect, allow five seconds for reconnects,
+                          #   then return ordinary windows and release the
+                          #   screen. Handshakes or unfinished layout work
+                          #   can delay release. Requires --virtual-display.
+                          #   Supports --main-display-while-connected. Omit
+                          #   --restore-windows-on-disconnect, --make-primary,
+                          #   multi-monitor and primary blanking options.
+                          #   Config key SESSION_VIRTUAL_DISPLAY=1.
 --main-display-while-connected  # While a client is connected, the session's primary
                           #   display is the Mac's main display: the Dock, the menu
                           #   bar and new windows appear remotely, and the Mac's own

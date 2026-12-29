@@ -13,6 +13,9 @@
 mod private_api;
 
 #[cfg(target_os = "macos")]
+pub(crate) use macos::SESSION_ID;
+
+#[cfg(target_os = "macos")]
 pub use macos::{
     activate_without_windows, arrange_displays, arrange_displays_for_session,
     is_hidpi_virtual_display, online_display, online_display_ids, right_edge_excluding,
@@ -788,6 +791,10 @@ mod macos {
         }
     }
 
+    // Input, audio and the session watcher need a stable reference even
+    // before WindowServer has assigned the first real CGDirectDisplayID.
+    pub(crate) const SESSION_ID: u32 = u32::MAX;
+
     pub struct VirtualDisplay {
         // RAII: dropped last so the CG handle is released after we've
         // logged anything we want to log about it.
@@ -917,6 +924,76 @@ mod macos {
     }
 
     impl VirtualDisplay {
+        /// Reserve a logical surface for negotiation without registering
+        /// a screen with WindowServer. Never pass SESSION_ID to capture.
+        pub fn parked(width: u16, height: u16, hidpi: bool) -> Self {
+            let ui_scale = if hidpi { 2 } else { 1 };
+            let (w, h) = (u32::from(width), u32::from(height));
+            Self {
+                handle: None,
+                display_id: SESSION_ID,
+                refresh_hz: 60,
+                serial: 0,
+                product: None,
+                origin_pts: (0., 0.),
+                size_pts: (
+                    mode_points(w, ui_scale) as f64,
+                    mode_points(h, ui_scale) as f64,
+                ),
+                hidpi,
+                ui_scale,
+                mode_px: (w, h),
+            }
+        }
+
+        pub fn attach_if_parked(&mut self, (w, h): (u16, u16), ui_scale: u32) -> Result<()> {
+            if self.display_id != SESSION_ID {
+                return Ok(());
+            }
+            let requested = (u32::from(w), u32::from(h));
+            let fallback = super::panel_basis(requested.0, requested.1);
+            let create = |(w, h)| Self::new(w, h, self.refresh_hz, self.hidpi, ui_scale);
+            *self = match create(requested) {
+                Err(error) if requested != fallback => {
+                    tracing::warn!(%error, ?fallback, "trying configured virtual display size");
+                    create(fallback)?
+                }
+                result => result?,
+            };
+            let mut remap = super::ID_REMAP.lock().unwrap_or_else(|e| e.into_inner());
+            remap.retain(|&(old, _)| old != SESSION_ID && old != self.display_id);
+            remap.push((SESSION_ID, self.display_id));
+            tracing::info!(
+                display_id = self.display_id,
+                "session virtual display attached"
+            );
+            Ok(())
+        }
+
+        pub fn attached_id(&self) -> Option<u32> {
+            // Window moves must target the screen this handle still owns,
+            // even if a cached display id has been reused after wake.
+            let live = self.handle.as_ref()?.live_display_id();
+            (live != 0 && live == super::current_id(self.display_id)).then_some(live)
+        }
+
+        /// Release the owned CGVirtualDisplay. The next client chooses a
+        /// fresh size and scale and may receive a different display id.
+        pub fn park(&mut self) {
+            let id = self.display_id;
+            if id == SESSION_ID {
+                return;
+            }
+            super::ID_REMAP
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|&(old, _)| old != SESSION_ID);
+            forget_scale(id);
+            self.display_id = SESSION_ID;
+            self.handle = None;
+            tracing::info!(display_id = id, "session virtual display released");
+        }
+
         /// Allocate a headless display for a `width × height`-pixel session
         /// at `refresh_hz` Hz. Refresh rate is mostly cosmetic — the RDP
         /// server's frame cadence is independent — but a real value

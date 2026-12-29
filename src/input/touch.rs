@@ -43,6 +43,7 @@ pub(super) enum Action {
     Drag(Point),
     Release,
     RevealDock(Point),
+    BringWindow,
     Scroll {
         start: Option<Point>,
         delta: Delta,
@@ -100,7 +101,7 @@ pub(super) struct Gesture {
     // At most two. Frames can update only one contact or list them in either order.
     contacts: Vec<Contact>,
     // Runs from the first down, even when the second finger resets the pan origin.
-    dock_since: Option<Duration>,
+    edge_tap: Option<(Edge, Duration)>,
     mode: Mode,
     origin: Point,
     last: Point,
@@ -113,15 +114,43 @@ pub(super) struct Gesture {
 
 const HOLD: Duration = Duration::from_millis(400);
 const SLOP: f64 = 6.;
+// Keep both fingers clear of the client's top-edge window controls.
+// The Dock still uses the last 64 points, including on smaller displays.
+const WINDOW_BAND: std::ops::Range<f64> = 32.0..112.0;
 const DOCK_BAND: f64 = 64.;
-const DOCK_JOIN: Duration = Duration::from_millis(120);
-const DOCK_TAP: Duration = Duration::from_millis(300);
+const EDGE_JOIN: Duration = Duration::from_millis(120);
+const EDGE_TAP: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Edge {
+    Top,
+    Bottom,
+}
+
+impl Display {
+    fn edge(self, y: f64) -> Option<Edge> {
+        let (_, top, _, height) = self.bounds;
+        if self.letterbox || height < 2. * DOCK_BAND {
+            None
+        } else if y >= top + height - DOCK_BAND {
+            Some(Edge::Bottom)
+        } else if height >= WINDOW_BAND.end + DOCK_BAND && WINDOW_BAND.contains(&(y - top)) {
+            Some(Edge::Top)
+        } else {
+            None
+        }
+    }
+}
 
 fn distance(a: Point, b: Point) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
 impl Gesture {
+    pub(super) fn paired(&self) -> bool {
+        self.contacts.len() == 2
+    }
+
     pub(super) fn dragging(&self) -> bool {
         self.mode == Mode::Drag
     }
@@ -157,18 +186,14 @@ impl Gesture {
                 if active.is_some() || self.contacts.len() == 2 || self.dragging() {
                     return self.cancel();
                 }
-                if self.contacts.is_empty() {
-                    self.dock_since = Some(now);
-                } else if self
-                    .dock_since
-                    .is_some_and(|t| now.saturating_sub(t) > DOCK_JOIN)
-                {
-                    self.dock_since = None;
-                }
-                let (_, top, _, height) = display.bounds;
-                if display.letterbox || at.1 < top + height - DOCK_BAND {
-                    self.dock_since = None;
-                }
+                let edge = display.edge(at.1);
+                self.edge_tap = if self.contacts.is_empty() {
+                    edge.map(|e| (e, now))
+                } else {
+                    self.edge_tap.filter(|&(first, t)| {
+                        Some(first) == edge && now.saturating_sub(t) <= EDGE_JOIN
+                    })
+                };
                 self.contacts.push(Contact {
                     id: c.contact_id,
                     down: at,
@@ -180,8 +205,8 @@ impl Gesture {
                 if p.up {
                     return self.cancel();
                 }
-                if self.dock_since.is_some() && distance(at, p.down) >= SLOP {
-                    self.dock_since = None;
+                if self.edge_tap.is_some() && distance(at, p.down) >= SLOP {
+                    self.edge_tap = None;
                 }
                 p.at = at;
                 p.up = flags.contains(Flags::UP);
@@ -199,22 +224,26 @@ impl Gesture {
             _ => return Action::None,
         };
         if self.contacts.iter().any(|p| p.up) {
-            // A staggered lift can still become a cancellation or a hold. Only
-            // the two-finger shortcut waits for both releases. Use the middle
-            // of the last point row, away from hot corners and adjacent screens.
-            if !begin
-                && self.mode == Mode::Pending
-                && self.contacts.len() == 2
-                && self
-                    .dock_since
-                    .is_some_and(|t| now.saturating_sub(t) <= DOCK_TAP)
-            {
+            // Wait for both releases on a possible edge tap. A staggered
+            // lift can still become a cancellation or a hold.
+            if let Some((edge, _)) = self.edge_tap.filter(|&(_, t)| {
+                !begin
+                    && self.mode == Mode::Pending
+                    && self.contacts.len() == 2
+                    && now.saturating_sub(t) <= EDGE_TAP
+            }) {
                 if !self.contacts.iter().all(|p| p.up) {
                     return Action::None;
                 }
-                let (x, y, w, h) = display.bounds;
                 *self = Self::default();
-                return Action::RevealDock((x + (w / 2.).floor(), y + h - 1.));
+                return match edge {
+                    Edge::Top => Action::BringWindow,
+                    Edge::Bottom => {
+                        // Middle of the last row avoids hot corners.
+                        let (x, y, w, h) = display.bounds;
+                        Action::RevealDock((x + (w / 2.).floor(), y + h - 1.))
+                    }
+                };
             }
             // Never promote the remaining finger to a fresh tap.
             let action = match self.mode {
@@ -336,6 +365,73 @@ mod tests {
             SCREEN,
             Duration::from_millis(ms),
         )
+    }
+
+    #[test]
+    fn only_a_stationary_pair_at_the_top_requests_one_window() {
+        for (y, expected) in [
+            (0, Action::None),
+            (63, Action::None),
+            (64, Action::BringWindow),
+            (104, Action::BringWindow),
+            (144, Action::BringWindow),
+            (223, Action::BringWindow),
+            (224, Action::None),
+            (1500, Action::None),
+        ] {
+            let mut g = Gesture::default();
+            send(&mut g, 0, vec![down(1, 350, 74)]);
+            assert!(!g.paired());
+            send(&mut g, 40, vec![down(2, 480, y)]);
+            assert!(g.paired());
+            assert_eq!(send(&mut g, 100, vec![up(2, 480, y)]), Action::None);
+            assert_eq!(send(&mut g, 120, vec![up(1, 350, 74)]), expected);
+        }
+        let mut g = Gesture::default();
+        send(&mut g, 0, vec![down(1, 300, 144), down(2, 410, 144)]);
+        assert!(matches!(
+            send(&mut g, 20, vec![moved(1, 300, 178), moved(2, 410, 178)]),
+            Action::Scroll { .. }
+        ));
+        assert_eq!(
+            send(&mut g, 140, vec![up(1, 300, 178), up(2, 410, 178)]),
+            Action::None
+        );
+        send(&mut g, 150, vec![down(1, 300, 144), down(2, 410, 144)]);
+        g.cancel();
+        assert_eq!(
+            send(&mut g, 180, vec![up(1, 300, 144), up(2, 410, 144)]),
+            Action::None
+        );
+    }
+
+    #[test]
+    fn inset_gesture_scales_with_the_desktop_and_skips_letterboxing() {
+        for (w, h, scale) in [(1194, 790, 2), (834, 1150, 2), (1194, 790, 1)] {
+            let mut display = Display {
+                desktop: ((w * scale) as u16, (h * scale) as u16),
+                bounds: (1512., -200., f64::from(w), f64::from(h)),
+                letterbox: false,
+            };
+            for letterbox in [false, true] {
+                display.letterbox = letterbox;
+                for (y, expected) in [
+                    (10, Action::None),
+                    (72, Action::BringWindow),
+                    (120, Action::None),
+                ] {
+                    let mut g = Gesture::default();
+                    let y = y * scale;
+                    let start = TouchFrame::new(0, vec![down(1, 200, y), down(2, 320, y)]);
+                    let end = TouchFrame::new(0, vec![up(2, 320, y), up(1, 200, y)]);
+                    assert_eq!(g.frame(&start, display, Duration::ZERO), Action::None);
+                    assert_eq!(
+                        g.frame(&end, display, Duration::from_millis(80)),
+                        if letterbox { Action::None } else { expected }
+                    );
+                }
+            }
+        }
     }
 
     #[test]

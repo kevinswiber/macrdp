@@ -461,6 +461,15 @@ struct Args {
     #[arg(long)]
     restore_windows_on_disconnect: bool,
 
+    /// Attach one virtual display for the session. After a five-second
+    /// reconnect grace, return ordinary windows to the Mac and release the
+    /// display. Use --main-display-while-connected to gather on connect.
+    #[arg(long, requires = "virtual_display", conflicts_with_all = [
+        "restore_windows_on_disconnect", "make_primary",
+        "multi_monitor", "detach_primary", "capture_primary", "shield_primary"
+    ])]
+    session_virtual_display: bool,
+
     /// While a client is connected, make the session's primary display the
     /// Mac's main display (Dock, menu bar, new windows), with the Mac's own
     /// screen moved aside as a secondary display; give it back on the last
@@ -2600,7 +2609,9 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                         // what restores the physical panel to main and repositions
                         // the vd off (0,0); the gather reads each display's live
                         // bounds. Off-thread so the watcher loop isn't blocked.
-                        if restore_windows {
+                        // A session-scoped display runs a source-filtered pass
+                        // after this watcher has restored the Mac's layout.
+                        if restore_windows && !tracker.session_scoped {
                             let task_work = overlay_work.clone();
                             std::thread::spawn(move || {
                                 let _lease = task_work;
@@ -2978,6 +2989,9 @@ fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
     }
     if on("APP_SWITCHER_HUD", false) {
         argv.push("--app-switcher-hud".into());
+    }
+    if on("SESSION_VIRTUAL_DISPLAY", false) {
+        argv.push("--session-virtual-display".into());
     }
     if on("RESTORE_WINDOWS_ON_DISCONNECT", false) {
         argv.push("--restore-windows-on-disconnect".into());
@@ -3453,6 +3467,7 @@ const CONFIG_KEYS: &[&str] = &[
     "RESTORE_WINDOWS_ON_DISCONNECT",
     "REVERSE_SCROLL",
     "RICH_CLIPBOARD",
+    "SESSION_VIRTUAL_DISPLAY",
     "STATS_ENDPOINT",
     "TCP_DROP_SECS",
     "TLS_CERT",
@@ -4049,7 +4064,7 @@ async fn async_main() -> Result<()> {
         }
     }
 
-    let session_tracker = capture::SessionTracker::default();
+    let session_tracker = capture::SessionTracker::new(args.session_virtual_display);
     #[cfg(target_os = "macos")]
     let permission_activity = permissions::ActivityHook::default();
     #[cfg(target_os = "macos")]
@@ -4139,6 +4154,14 @@ async fn async_main() -> Result<()> {
             // half that), for `auto` too. Each connection then picks its own
             // UI scale in `CaptureDisplay::sync_virtual_display`.
             let create = |(w, h): (u16, u16)| {
+                #[cfg(target_os = "macos")]
+                if args.session_virtual_display {
+                    return Ok(virtual_display::VirtualDisplay::parked(
+                        w,
+                        h,
+                        vd_hidpi.capable(),
+                    ));
+                }
                 virtual_display::VirtualDisplay::new(
                     u32::from(w),
                     u32::from(h),
@@ -4167,14 +4190,18 @@ async fn async_main() -> Result<()> {
                 }
                 Err(e) => return Err(e).context("attaching virtual display"),
             };
-            info!(
-                display_id = vd.display_id(),
-                origin = ?vd.origin_pts(),
-                size = ?vd.size_pts(),
-                hidpi = virtual_display::is_hidpi_virtual_display(vd.display_id()),
-                "virtual display attached — the RDP session uses this surface; \
-                 your primary panel is untouched"
-            );
+            if args.session_virtual_display {
+                info!("virtual display deferred until a client connects");
+            } else {
+                info!(
+                    display_id = vd.display_id(),
+                    origin = ?vd.origin_pts(),
+                    size = ?vd.size_pts(),
+                    hidpi = virtual_display::is_hidpi_virtual_display(vd.display_id()),
+                    "virtual display attached — the RDP session uses this surface; \
+                     your primary panel is untouched"
+                );
+            }
             Some(Arc::new(std::sync::Mutex::new(vd)))
         } else {
             None
@@ -4387,7 +4414,9 @@ async fn async_main() -> Result<()> {
         // moved the display to (0, 0), the cached size is fine but
         // we want a fresh read for parity with the input handler.
         #[cfg(target_os = "macos")]
-        let size = {
+        let size = if args.session_virtual_display {
+            vd.size_pts()
+        } else {
             let b = core_graphics::display::CGDisplay::new(vd.display_id()).bounds();
             (b.size.width, b.size.height)
         };
@@ -4677,6 +4706,7 @@ async fn async_main() -> Result<()> {
         // Headless modes, and plain --virtual-display with
         // --restore-windows-on-disconnect, count sessions for their watcher.
         session_tracker: (headless
+            || args.session_virtual_display
             || (args.virtual_display
                 && (args.restore_windows_on_disconnect || args.main_display_while_connected)))
             .then(|| session_tracker.clone()),
@@ -4878,6 +4908,15 @@ async fn async_main() -> Result<()> {
         input::modifier_reset_handle(),
     )));
     hooks.push(Box::new(conn_hooks::InputReleaseHook(release_handle)));
+    #[cfg(target_os = "macos")]
+    if args.session_virtual_display {
+        input::install_window_return(
+            &mut hooks,
+            virtual_display.clone().expect("requires a virtual display"),
+            physical_main_id,
+            session_tracker.clone(),
+        );
+    }
     hooks.push(Box::new(conn_hooks::AdoptResetHook(suppress_next_adopt)));
     // `--virtual-display-hidpi=auto` sizes the virtual display from the
     // desktop scale factor the connecting client announces.
@@ -5503,6 +5542,44 @@ mod config_tests {
             let args = args_from_config(&p).unwrap();
             fs::remove_file(&p).ok();
             assert_eq!((args.pixel_scroll, args.direct_touch), (pixel, touch));
+        }
+    }
+
+    #[test]
+    fn session_virtual_display_requires_a_single_display() {
+        use clap::Parser;
+        let flag = "--session-virtual-display";
+        assert!(Args::try_parse_from(["macrdp", flag]).is_err());
+        assert!(Args::try_parse_from([
+            "macrdp",
+            "--virtual-display",
+            flag,
+            "--main-display-while-connected"
+        ])
+        .is_ok());
+        for conflict in [
+            "--restore-windows-on-disconnect",
+            "--make-primary",
+            "--multi-monitor",
+            "--detach-primary",
+            "--capture-primary",
+            "--shield-primary",
+        ] {
+            assert!(
+                Args::try_parse_from(["macrdp", "--virtual-display", flag, conflict]).is_err(),
+                "{conflict}"
+            );
+        }
+        for enabled in [false, true] {
+            let cfg = format!(
+                "VIRTUAL_DISPLAY=1\nSESSION_VIRTUAL_DISPLAY={}",
+                u8::from(enabled)
+            );
+            let p = write_temp("return", &cfg);
+            let args = args_from_config(&p).unwrap();
+            fs::remove_file(&p).ok();
+            assert_eq!(args.session_virtual_display, enabled);
+            assert!(!args.restore_windows_on_disconnect && !args.main_display_while_connected);
         }
     }
 
