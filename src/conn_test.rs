@@ -3037,7 +3037,7 @@ async fn progressive_session(motion: bool) -> Result<()> {
         corner: Option<[u8; 4]>,
         lossless: Vec<(ironrdp_pdu::geometry::ExclusiveRectangle, Vec<u8>)>,
         origins: Vec<(u16, u16)>,
-        moves: Vec<i32>,
+        moves: Vec<(i32, i32)>,
         screens: Vec<(u16, u16)>,
     }
     struct Client(Arc<Mutex<Received>>);
@@ -3071,10 +3071,11 @@ async fn progressive_session(motion: bool) -> Result<()> {
             }
             assert_eq!(pdu.destination_points.len(), 1);
             let point = &pdu.destination_points[0];
-            assert_eq!(point.x, pdu.source_rectangle.left);
-            received
-                .moves
-                .push(i32::from(pdu.source_rectangle.top) - i32::from(point.y));
+            let r = &pdu.source_rectangle;
+            received.moves.push((
+                i32::from(r.left) - i32::from(point.x),
+                i32::from(r.top) - i32::from(point.y),
+            ));
         }
 
         fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
@@ -3333,14 +3334,16 @@ async fn progressive_session(motion: bool) -> Result<()> {
                         10 | 14 | 15 | 17 | 18 => assert!(state.origins.is_empty()),
                         5 => {
                             assert!(
-                                !state.moves.is_empty() && state.moves.iter().all(|&dy| dy == 64)
+                                !state.moves.is_empty()
+                                    && state.moves.iter().all(|&d| d == (0, 64))
                             );
                             assert!(state.origins.is_empty());
                             assert_eq!(state.payloads.len(), 5);
                         }
                         6 => {
                             assert!(
-                                !state.moves.is_empty() && state.moves.iter().all(|&dy| dy == -13)
+                                !state.moves.is_empty()
+                                    && state.moves.iter().all(|&d| d == (0, -13))
                             );
                             assert_eq!(state.origins.len(), usize::from(w / TILE));
                             assert_eq!(state.payloads.len(), 6);
@@ -3491,6 +3494,42 @@ async fn progressive_session(motion: bool) -> Result<()> {
                 wait_for_count(&gfx, 0).await?;
                 let corner = received.lock().unwrap().corner.unwrap();
                 assert!(corner[..3].iter().all(|c| c.abs_diff(220) <= 2));
+
+                // Copy the interior of a pane to the left by 37 pixels.
+                // Leave its margins unchanged, so the client receives a
+                // complete frame of surface commands without a bitmap.
+                for frame in 28..=29 {
+                    if frame == 28 {
+                        for (y, row) in pixels.chunks_exact_mut(stride).enumerate() {
+                            for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                                *p = [x as u8, (x >> 8) as u8, y as u8, 255];
+                            }
+                        }
+                    } else {
+                        for row in pixels.chunks_exact_mut(stride) {
+                            row.copy_within(4 * (64 + 37)..4 * (960 + 37), 4 * 64);
+                        }
+                    }
+                    assert!(gfx.submit_bgra(&pixels, stride, false, false)?);
+                    pump_until(
+                        &mut framed,
+                        &mut channels,
+                        result.user_channel_id,
+                        Duration::from_secs(10),
+                        || received.lock().unwrap().completed == frame,
+                        "horizontal copy",
+                    )
+                    .await?;
+                    wait_for_count(&gfx, 0).await?;
+                    let mut state = received.lock().unwrap();
+                    if frame == 29 {
+                        assert_eq!(state.moves, vec![(37, 0); usize::from(HEIGHT / TILE)]);
+                        assert!(state.origins.is_empty() && state.lossless.is_empty());
+                    }
+                    state.moves.clear();
+                    state.origins.clear();
+                    state.lossless.clear();
+                }
             }
             let state = received.lock().unwrap();
             println!(

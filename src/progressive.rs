@@ -407,7 +407,27 @@ pub(crate) fn encode_update(
                 };
                 if let Some((dy, multiple)) = shift {
                     contested = multiple;
-                    copies = motion::split(surface, surface, width, dy, old, bgra, &mut best);
+                    copies = motion::split(
+                        surface,
+                        surface,
+                        width,
+                        motion::Shift::Scroll(dy),
+                        old,
+                        bgra,
+                        &mut best,
+                    );
+                }
+                if !animation
+                    && copies.is_empty()
+                    && old.len() <= MAX_REFERENCE_BYTES
+                    && changed >= (4 * TILE * TILE) as u64
+                {
+                    if let Some(shift) = motion::translation(stride, old, bgra, &rects) {
+                        // A saved pane may cover more than this fallback.
+                        contested = true;
+                        copies =
+                            motion::split(surface, surface, width, shift, old, bgra, &mut best);
+                    }
                 }
                 // A good scroll in one pane can lose to a saved view covering
                 // both. Compare using the original damage, before trimming.
@@ -418,8 +438,15 @@ pub(crate) fn encode_update(
                 {
                     for (id, reference) in available {
                         let mut residual = rects.clone();
-                        let candidate =
-                            motion::split(id, surface, width, 0, reference, bgra, &mut residual);
+                        let candidate = motion::split(
+                            id,
+                            surface,
+                            width,
+                            motion::Shift::Saved,
+                            reference,
+                            bgra,
+                            &mut residual,
+                        );
                         if !candidate.is_empty() && area(&residual) < area(&best) {
                             best = residual;
                             copy_source = reference;

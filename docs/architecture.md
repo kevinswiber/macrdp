@@ -186,7 +186,11 @@ src/progressive.rs  Encode changed 64×64 tiles as RemoteFX Progressive.
   progressive/motion.rs  Detect vertical scrolls and compare sparse edits
                   against the image left by the ordered surface copies.
                   Large searches divide columns among up to six workers.
-                  Combine votes before choosing a shift. During the first
+                  Combine votes before choosing a shift. When that misses,
+                  sample up to 64 dirty tiles for a horizontal move or a
+                  scroll with repeated lines. Confirm every copied pixel
+                  against the represented source. Order runs to avoid
+                  overwriting a later source. During the first
                   700 ms of a Retina overview, skip this search for damage
                   covering at least a quarter of the screen. A later miss
                   on the saved view still permits ordinary scroll copies.

@@ -387,6 +387,10 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   a clear winner by verified pixel coverage. At a scroll
                           #   boundary it leaves stationary edges in place, copies
                           #   matching rows and paints the remaining strip.
+                          #   On screens up to four million pixels, a missed
+                          #   scroll can still reuse exact tiles for sideways
+                          #   or vertical moves of up to 128 pixels. This needs
+                          #   at least four tiles and a quarter of dirty tiles.
                           #   A repaint or resize starts with a
                           #   complete image. On screens up to two
                           #   million pixels, a pair of unmapped surfaces can save
