@@ -77,3 +77,24 @@ The pipeline: the client's PCM arrives over `AUDIO_INPUT` → macrdp writes it i
 **Live-telemetry endpoint (`--stats-endpoint`, opt-in, default OFF)** — a **read-only** Unix socket (`src/stats.rs`, `~/Library/Application Support/macrdp/stats.sock`, mode 0600, answering only this user; config `STATS_ENDPOINT=1`) that writes **one JSON snapshot** of the live H.264 session on each connect and closes: current bitrate + the `--bitrate` ceiling, link RTT, standing queue delay, fps, frames sent, and the session dimensions. When the served connection ends it reports `connected:false` with the per-session values zeroed. **No disk writes** — the snapshot is a handful of in-memory atomics updated at three *low-frequency* points in the encode path (connection setup, the adaptive-bitrate step, and the QoE callback), each guarded so that when the endpoint is off the default runtime path is a **byte-identical no-op** (`stats::global()` returns `None`). It exists for the menu-bar controller's Status pane (below), which polls it every ~2 s only while that pane is open and a client is connected; the response is served inline with a 2 s write-timeout so a stuck/hostile local process can't wedge or flood it. It carries only the local session's own A/V numbers (no client IP/hostname) and never reads request bytes — see the loopback-IPC trust-boundary note in `@docs/macos-gotchas.md` (channel 0). macOS-only concern, cross-platform code.
 
 **Menu-bar controller — tabbed Settings window.** The bundled `macrdpController.app` (menu-bar front-end that drives the LaunchAgent + `config.env`; `gui/Sources/macrdptray`) presents a real **tabbed Settings window** ("Show macrdp…") with a System-Settings-style sidebar (Status · Connection · Video · Audio · Display · Input · Redirection · Advanced · Permissions — also a **Section** menu, ⌘1–⌘9) instead of the old flat menu submenus. Settings edit an in-memory **draft** and apply in **one** server restart via **Apply/Revert** (rather than one restart per toggle); the tray menu is trimmed to Show / Start / Stop / Restart / Quit. The **Status** tab shows live server RAM/CPU/uptime (`ps`) + the connected client (`lsof` + the log fingerprint), and — when `--stats-endpoint` is on — the live bitrate/RTT/fps/frames from the endpoint above. The **Video** tab exposes the **H.264 bitrate ceiling** (via the new `BITRATE` config key → `--bitrate`) + the adaptive-bitrate toggle. The **Display** tab has a **Lock while away** section for `--lock-on-disconnect` + `--auto-unlock` (the `LOCK_ON_DISCONNECT` / `AUTO_UNLOCK` keys) — both greyed out and cleared unless a Detach/Blank headless mode is picked, since the server ignores them without one, and an orange warning when the lock is on without auto-unlock, because a remote-only Mac is unreachable once it locks. Plus an **About macrdp** panel (version + status). The controller needs no TCC grants of its own.
+
+## Optional native video profiles
+
+With `MACRDP_PRIVATE_VIDEO=1`, a compatible client can request a hardware
+profile for one connection. Standard clients keep their existing graphics
+path. This experimental extension requires one surface, BGRA capture, even
+dimensions, Annex B and GFX 8.1 with AVC420 available. Codec selection
+falls back to standard AVC420 if the requested encoder cannot be created
+at startup. Reconnect to change formats. Loss of a frame or a surface
+reset must preserve the selection.
+
+The private capability version is `0x44534b01`. Its four little-endian
+data bytes encode `0x4d430000 | mode`. A single matching offer allows the
+server to confirm selection with the first keyframe's WireToSurface1
+codec ID, `0xf200 + mode`. The bitmap uses the AVC420 region metadata
+layout followed by one Annex B picture. Modes 1 through 5 are H.264 High
+4:2:0, H.264 High 4:4:4 Predictive, HEVC Main 4:2:0 with speed priority,
+HEVC 4:4:4 with speed priority disabled and HEVC 4:4:4 with speed priority
+enabled. These IDs are private to the paired implementations. Native
+4:4:4 carries full-resolution chroma in one picture and requires a matching
+decoder. Standard RDP AVC444v2 uses different packing.

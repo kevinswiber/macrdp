@@ -1,23 +1,6 @@
-//! VideoToolbox H.264 encoder, fed from `BitmapUpdate`s and producing
-//! compressed H.264 sample buffers for the EGFX (AVC420) path.
-//!
-//! Scoped to "Phase 2 Step 1" of the H.264 plan: get a working
-//! `VTCompressionSession`, push BGRA frames in, collect compressed bytes
-//! out via the output callback. Wiring the output into
-//! `Avc420BitmapStream` and the `GfxServerFactory` bridge is the next
-//! step and lives in `src/h264.rs`.
-//!
-//! Conventions follow `src/auth.rs::pam_impl`: direct `extern "C"`,
-//! no wrapper crate — the call surface here is small. macOS-only.
-//!
-//! Bitstream format note. VideoToolbox emits *AVCC*-style sample data:
-//! NAL units prefixed with a 4-byte big-endian length, and SPS+PPS
-//! carried out-of-band in the `CMFormatDescription`. MS-RDPRFX-AVC420
-//! wants *Annex-B*: NAL units prefixed with `00 00 00 01` start codes,
-//! with SPS/PPS prepended to each keyframe. The conversion is straight-
-//! forward (rewrite length prefixes → start codes, prepend
-//! parameter-set NALs to keyframes) but lives outside this module —
-//! this file's job is purely to surface the encoded NALs.
+//! VideoToolbox encoder for standard AVC420 and explicitly negotiated
+//! native profiles. The callback returns length-prefixed NAL units plus
+//! parameter sets on keyframes. The graphics pipeline handles framing.
 
 #![cfg(target_os = "macos")]
 
@@ -27,19 +10,40 @@ use std::sync::{mpsc, Arc};
 
 use anyhow::{anyhow, bail, Result};
 
-/// One H.264 sample as emitted by VideoToolbox. The payload is AVCC-
-/// formatted (length-prefixed NAL units, no start codes). When this is
-/// a keyframe (`is_keyframe = true`), `parameter_sets` carries the
-/// SPS/PPS NALs that the client needs to decode it — these come out of
-/// the `CMFormatDescription` and are required only on keyframes for
-/// Annex-B conversion downstream.
+/// Only Baseline is the legacy AVC420 path. Each other mode requires
+/// explicit agreement between the graphics sender and receiver. Neither
+/// native 4:4:4 codec uses the two-view RDP AVC444 packing.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VideoMode {
+    #[default]
+    Baseline = 0,
+    High420 = 1,
+    High444 = 2,
+    Hevc420 = 3,
+    Hevc444 = 4,
+    Hevc444Fast = 5,
+}
+
+impl VideoMode {
+    fn hevc(self) -> bool {
+        matches!(self, Self::Hevc420 | Self::Hevc444 | Self::Hevc444Fast)
+    }
+
+    fn full_chroma(self) -> bool {
+        matches!(self, Self::High444 | Self::Hevc444 | Self::Hevc444Fast)
+    }
+}
+
+/// Four-byte length prefixes, plus out-of-band SPS/PPS (and HEVC VPS)
+/// on keyframes for Annex B conversion downstream.
 #[derive(Debug, Clone)]
 pub struct EncodedFrame {
     pub data: Vec<u8>,
     pub is_keyframe: bool,
     #[allow(dead_code)]
     pub pts: i64,
-    /// SPS / PPS NAL units (raw, no length prefix and no start code).
+    /// VPS (HEVC only), SPS and PPS NALs without a length prefix or start code.
     /// Populated only on keyframes — empty on non-keyframes.
     pub parameter_sets: Vec<Vec<u8>>,
 }
@@ -48,6 +52,7 @@ pub struct EncodedFrame {
 /// session replacement. VT can call back inline before submission returns.
 /// Never take a graphics or capture lock from the callback.
 struct Output {
+    mode: VideoMode,
     tx: mpsc::Sender<EncodedFrame>,
     delivered: AtomicU64,
     failed: AtomicBool,
@@ -157,8 +162,39 @@ impl Encoder {
         bitrate_bps: u32,
         keyframe_secs: f32,
     ) -> Result<Self> {
+        Self::new_with_mode(
+            width,
+            height,
+            fps,
+            bitrate_bps,
+            keyframe_secs,
+            VideoMode::Baseline,
+        )
+    }
+
+    /// Private modes require hardware and full-range BGRA conversion. Return
+    /// setup errors to the caller before it advertises the selected mode.
+    pub fn new_with_mode(
+        width: u16,
+        height: u16,
+        fps: u32,
+        bitrate_bps: u32,
+        keyframe_secs: f32,
+        mode: VideoMode,
+    ) -> Result<Self> {
+        let native = mode != VideoMode::Baseline;
+        if native
+            && (width == 0
+                || height == 0
+                || fps == 0
+                || !width.is_multiple_of(2)
+                || !height.is_multiple_of(2))
+        {
+            bail!("native video requires nonzero fps and positive even dimensions");
+        }
         let (tx, rx) = mpsc::channel::<EncodedFrame>();
         let output = Arc::new(Output {
+            mode,
             tx,
             delivered: AtomicU64::new(0),
             failed: AtomicBool::new(false),
@@ -167,14 +203,15 @@ impl Encoder {
         // Default to full-range NV12 — verified to fix mstsc's washed/lighter
         // image while keeping FreeRDP correct. Opt back out to video-range (let
         // VT convert from BGRA) with MACRDP_H264_FULL_RANGE=0 for debugging.
-        let full_range = !matches!(
-            std::env::var("MACRDP_H264_FULL_RANGE").as_deref(),
-            Ok("0") | Ok("false") | Ok("FALSE")
-        );
+        let full_range = native
+            || !matches!(
+                std::env::var("MACRDP_H264_FULL_RANGE").as_deref(),
+                Ok("0") | Ok("false") | Ok("FALSE")
+            );
         // Keyframe interval is a frame count; derive it from the requested
         // seconds and the frame rate. At least 1 (every frame an IDR).
         let keyframe_frames = (f64::from(fps) * f64::from(keyframe_secs)).round().max(1.0) as u32;
-        let requested = std::env::var("MACRDP_VT_LOW_LATENCY").as_deref() == Ok("1");
+        let requested = !native && std::env::var("MACRDP_VT_LOW_LATENCY").as_deref() == Ok("1");
         let session = with_rate_control(requested, fps, |rate| {
             ffi::create_session(
                 width,
@@ -182,6 +219,7 @@ impl Encoder {
                 bitrate_bps,
                 VT_KEYFRAME_BACKSTOP,
                 output.clone(),
+                fps,
                 rate,
             )
         })?;
@@ -200,6 +238,10 @@ impl Encoder {
         })
     }
 
+    pub fn mode(&self) -> VideoMode {
+        self.inner.output.mode
+    }
+
     /// A quiet desktop may have no fresh captures to trigger the fallback.
     pub fn needs_repaint(&self) -> bool {
         !self.retried && self.inner.output.failed.load(Ordering::Acquire)
@@ -213,7 +255,8 @@ impl Encoder {
     /// Called before the in-flight gate, even if every slot is occupied.
     /// Reuse the FIFO and monotonically increasing PTS. Frames already in the
     /// queue still count against the cap until the ship thread handles them.
-    /// The next submission starts an independent standard H.264 stream.
+    /// The next submission starts a new reference chain in the same codec.
+    /// Only Baseline may drop its optional low-latency rate control.
     pub fn recover_output(&mut self, bitrate_bps: u32) -> Result<Option<u64>> {
         let output = &self.inner.output;
         if !output.failed.load(Ordering::Acquire) {
@@ -226,6 +269,7 @@ impl Encoder {
             bitrate_bps,
             VT_KEYFRAME_BACKSTOP,
             output.clone(),
+            self.fps,
             None,
         )?;
         // Invalidate the old VT session before reopening its output gate.
@@ -237,6 +281,7 @@ impl Encoder {
         self.frames_since_keyframe = self.keyframe_interval;
         tracing::info!(
             delivered,
+            mode = ?output.mode,
             "VideoToolbox restarted with standard rate control"
         );
         Ok(Some(delivered))
@@ -295,6 +340,9 @@ impl Encoder {
     /// `drain()`. VT calls our output callback on its own thread, so
     /// the channel decouples producer and consumer cleanly.
     pub fn encode_bgra(&mut self, bgra: &[u8], stride: usize, force_keyframe: bool) -> Result<()> {
+        if stride < usize::from(self.width) * 4 {
+            bail!("BGRA stride is shorter than one pixel row");
+        }
         let expected = stride
             .checked_mul(self.height.into())
             .ok_or_else(|| anyhow!("stride*height overflows usize"))?;
@@ -318,7 +366,7 @@ impl Encoder {
         };
         tracing::trace!(pts, "VT submit BGRA");
         ffi::encode_frame(
-            &self.inner,
+            &mut self.inner,
             bgra,
             self.width,
             self.height,
@@ -341,6 +389,9 @@ impl Encoder {
         pixel_buffer: &screencapturekit::cv::CVPixelBuffer,
         force_keyframe: bool,
     ) -> Result<()> {
+        if self.mode() != VideoMode::Baseline {
+            bail!("native video needs BGRA capture");
+        }
         let pixel_buffer = pixel_buffer.as_ptr() as *const c_void;
         // SAFETY: `pixel_buffer` comes from a live, retained `CVPixelBuffer`
         // borrowed for the whole call.
@@ -423,7 +474,7 @@ pub fn nv12_full_range_to_bgra(
 }
 
 mod ffi {
-    use super::EncodedFrame;
+    use super::{EncodedFrame, VideoMode};
     use anyhow::{anyhow, bail, Result};
     use std::ffi::c_void;
     use std::ptr;
@@ -612,6 +663,15 @@ mod ffi {
             nal_unit_header_length_out: *mut i32,
         ) -> OSStatus;
 
+        fn CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+            fmt: CMFormatDescriptionRef,
+            param_set_index: usize,
+            param_set_pointer_out: *mut *const u8,
+            param_set_size_out: *mut usize,
+            param_set_count_out: *mut usize,
+            nal_unit_header_length_out: *mut i32,
+        ) -> OSStatus;
+
         // CFArray (used to test the "NotSync" keyframe attachment).
         pub(super) fn CFArrayGetCount(arr: CFArrayRef) -> isize;
         pub(super) fn CFArrayGetValueAtIndex(arr: CFArrayRef, idx: isize) -> CFTypeRef;
@@ -665,6 +725,8 @@ mod ffi {
         pub(super) session: VTCompressionSessionRef,
         // VT borrows this until SessionGuard::drop invalidates the session.
         pub(super) output: Arc<super::Output>,
+        // Reused planar Cb and Cr buffers, allocated only for native 4:4:4.
+        chroma: Vec<u8>,
     }
 
     impl Drop for SessionGuard {
@@ -680,19 +742,286 @@ mod ffi {
     // The session itself is documented as thread-safe.
     unsafe impl Send for SessionGuard {}
 
+    // Keep the opt-in profile discovery and IOSurface requirements together.
+    // This stays inline so the isolated encoder probes can export this module.
+    mod native {
+        use super::*;
+        use anyhow::{ensure, Context};
+
+        extern "C" {
+            pub(super) static kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:
+                CFStringRef;
+            static kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: CFStringRef;
+            static kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: CFStringRef;
+            static kVTPropertySupportedValueListKey: CFStringRef;
+            static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+            static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+            fn CFStringCreateWithCString(
+                allocator: CFAllocatorRef,
+                string: *const std::ffi::c_char,
+                encoding: u32,
+            ) -> CFStringRef;
+            fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> Boolean;
+            fn VTSessionCopySupportedPropertyDictionary(
+                session: VTCompressionSessionRef,
+                dict: *mut CFDictionaryRef,
+            ) -> OSStatus;
+            fn VTSessionCopyProperty(
+                session: VTCompressionSessionRef,
+                key: CFStringRef,
+                allocator: CFAllocatorRef,
+                value: *mut CFTypeRef,
+            ) -> OSStatus;
+            fn VTCompressionSessionGetPixelBufferPool(
+                session: VTCompressionSessionRef,
+            ) -> CFTypeRef;
+            fn CVPixelBufferPoolCreatePixelBuffer(
+                allocator: CFAllocatorRef,
+                pool: CFTypeRef,
+                pixel: *mut CVPixelBufferRef,
+            ) -> OSStatus;
+            fn CVPixelBufferGetPlaneCount(pixel: CVPixelBufferRef) -> usize;
+            fn CVPixelBufferGetHeightOfPlane(pixel: CVPixelBufferRef, plane: usize) -> usize;
+        }
+
+        pub(super) struct Owned(pub(super) CFTypeRef);
+
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { CFRelease(self.0) };
+                }
+            }
+        }
+
+        fn format(mode: VideoMode) -> OSType {
+            if mode.full_chroma() {
+                u32::from_be_bytes(*b"444f")
+            } else {
+                K_CV_PIXEL_FORMAT_TYPE_420F
+            }
+        }
+
+        pub(super) fn attributes(mode: VideoMode) -> Result<Owned> {
+            // The outer dictionary retains both the pixel-format number and
+            // the empty IOSurface properties dictionary.
+            unsafe {
+                let code = format(mode) as i32;
+                let number = Owned(CFNumberCreate(
+                    ptr::null(),
+                    KCF_NUMBER_INT32_TYPE,
+                    (&code as *const i32).cast(),
+                ));
+                // CoreVideo may copy and populate this dictionary later.
+                // Its keys and values need retaining even though it starts empty.
+                let surface = Owned(CFDictionaryCreate(
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    ptr::addr_of!(kCFTypeDictionaryKeyCallBacks).cast(),
+                    ptr::addr_of!(kCFTypeDictionaryValueCallBacks).cast(),
+                ));
+                ensure!(
+                    !number.0.is_null() && !surface.0.is_null(),
+                    "cannot allocate IOSurface settings"
+                );
+                let keys = [
+                    kCVPixelBufferPixelFormatTypeKey,
+                    kCVPixelBufferIOSurfacePropertiesKey,
+                ];
+                let values = [number.0, surface.0];
+                let attrs = Owned(CFDictionaryCreate(
+                    ptr::null(),
+                    keys.as_ptr(),
+                    values.as_ptr(),
+                    2,
+                    ptr::addr_of!(kCFTypeDictionaryKeyCallBacks).cast(),
+                    ptr::addr_of!(kCFTypeDictionaryValueCallBacks).cast(),
+                ));
+                ensure!(!attrs.0.is_null(), "cannot allocate input attributes");
+                Ok(attrs)
+            }
+        }
+
+        pub(super) fn configure(
+            session: VTCompressionSessionRef,
+            mode: VideoMode,
+            fps: u32,
+        ) -> Result<()> {
+            // The SDK doesn't publish constants for all the runtime profiles.
+            // Check the specific encoder's list before passing a string to VT.
+            let name = match mode {
+                VideoMode::High420 => c"H264_High_AutoLevel",
+                VideoMode::High444 => c"H264_High444Predictive_AutoLevel",
+                VideoMode::Hevc420 => c"HEVC_Main_AutoLevel",
+                VideoMode::Hevc444 | VideoMode::Hevc444Fast => c"HEVC_Main444_AutoLevel",
+                VideoMode::Baseline => bail!("Baseline does not require a native profile"),
+            };
+            unsafe {
+                const UTF8: u32 = 0x0800_0100;
+                let profile = Owned(CFStringCreateWithCString(ptr::null(), name.as_ptr(), UTF8));
+                ensure!(!profile.0.is_null(), "cannot allocate {name:?}");
+                let mut props = Owned(ptr::null());
+                let status = VTSessionCopySupportedPropertyDictionary(session, &mut props.0);
+                ensure!(
+                    status == 0 && !props.0.is_null(),
+                    "cannot query VT profiles: {status}"
+                );
+                let key = kVTCompressionPropertyKey_ProfileLevel;
+                let levels = CFDictionaryGetValue(props.0, key);
+                ensure!(!levels.is_null(), "missing VT ProfileLevel");
+                let list = CFDictionaryGetValue(levels, kVTPropertySupportedValueListKey);
+                ensure!(
+                    !list.is_null()
+                        && (0..CFArrayGetCount(list))
+                            .any(|i| CFEqual(CFArrayGetValueAtIndex(list, i), profile.0) != 0),
+                    "unsupported VT profile {name:?}"
+                );
+                set_string(session, key, profile.0)
+                    .with_context(|| format!("VT profile {name:?}"))?;
+                set_i32(
+                    session,
+                    kVTCompressionPropertyKey_ExpectedFrameRate,
+                    fps.try_into()?,
+                )?;
+                if mode.hevc() {
+                    let fast = if mode == VideoMode::Hevc444 {
+                        kCFBooleanFalse
+                    } else {
+                        kCFBooleanTrue
+                    };
+                    set_bool(
+                        session,
+                        kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                        fast,
+                    )
+                    .context("VT HEVC speed preference")?;
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn require_hardware(session: VTCompressionSessionRef) -> Result<()> {
+            unsafe {
+                let mut value = Owned(ptr::null());
+                let status = VTSessionCopyProperty(
+                    session,
+                    kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                    ptr::null(),
+                    &mut value.0,
+                );
+                ensure!(
+                    status == 0 && value.0 == kCFBooleanTrue,
+                    "VT hardware encoder unconfirmed: {status}"
+                );
+            }
+            Ok(())
+        }
+
+        // Borrow VT's current pool. The caller owns the resulting buffer
+        // until submit returns, after which VT may hold its own reference.
+        pub(super) fn buffer(
+            guard: &mut SessionGuard,
+            bgra: &[u8],
+            stride: usize,
+            width: usize,
+            height: usize,
+        ) -> Result<Owned> {
+            let mode = guard.output.mode;
+            let mut pixel = Owned(ptr::null());
+            unsafe {
+                let pool = VTCompressionSessionGetPixelBufferPool(guard.session);
+                ensure!(!pool.is_null(), "VT input pool unavailable");
+                let status = CVPixelBufferPoolCreatePixelBuffer(ptr::null(), pool, &mut pixel.0);
+                let pb = pixel.0;
+                ensure!(
+                    status == 0 && !pb.is_null(),
+                    "VT pool allocation failed: {status}"
+                );
+                ensure!(
+                    CVPixelBufferGetPixelFormatType(pb) == format(mode)
+                        && CVPixelBufferGetWidth(pb) == width
+                        && CVPixelBufferGetHeight(pb) == height
+                        && CVPixelBufferGetPlaneCount(pb) == 2,
+                    "unexpected VT input layout for {mode:?}"
+                );
+                let status = CVPixelBufferLockBaseAddress(pb, 0);
+                ensure!(status == 0, "VT input lock failed: {status}");
+                let result = (|| -> Result<()> {
+                    let y = CVPixelBufferGetBaseAddressOfPlane(pb, 0).cast::<u8>();
+                    let uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1).cast::<u8>();
+                    let ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+                    let uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+                    let uvh = if mode.full_chroma() {
+                        height
+                    } else {
+                        height / 2
+                    };
+                    ensure!(
+                        !y.is_null()
+                            && !uv.is_null()
+                            && ys >= width
+                            && uvs >= if mode.full_chroma() { 2 * width } else { width }
+                            && CVPixelBufferGetHeightOfPlane(pb, 0) >= height
+                            && CVPixelBufferGetHeightOfPlane(pb, 1) >= uvh,
+                        "invalid VT input planes for {mode:?}"
+                    );
+                    // The locked buffer has separate Y and CbCr planes. The
+                    // actual row pitches may include IOSurface padding.
+                    let y = std::slice::from_raw_parts_mut(y, ys * height);
+                    let uv = std::slice::from_raw_parts_mut(uv, uvs * uvh);
+                    if !mode.full_chroma() {
+                        return bgra_to_nv12_full_range_vimage(
+                            bgra, stride, width, height, y, ys, uv, uvs,
+                        );
+                    }
+                    guard.chroma.resize(width * height * 2, 0);
+                    let (cb, cr) = guard.chroma.split_at_mut(width * height);
+                    bgra_to_yuv444_planar_vimage(
+                        bgra, stride, width, height, y, ys, cb, width, cr, width,
+                    )?;
+                    for ((row, b), r) in uv
+                        .chunks_exact_mut(uvs)
+                        .zip(cb.chunks_exact(width))
+                        .zip(cr.chunks_exact(width))
+                    {
+                        let pairs = row[..2 * width].as_chunks_mut::<2>().0;
+                        for i in 0..width {
+                            pairs[i] = [b[i], r[i]];
+                        }
+                    }
+                    Ok(())
+                })();
+                let status = CVPixelBufferUnlockBaseAddress(pb, 0);
+                result?;
+                ensure!(status == 0, "VT input unlock failed: {status}");
+            }
+            Ok(pixel)
+        }
+    }
+
     pub(super) fn create_session(
         width: u16,
         height: u16,
         bitrate_bps: u32,
         keyframe_frames: u32,
         output: Arc<super::Output>,
+        fps: u32,
         low_latency_fps: Option<i32>,
     ) -> Result<SessionGuard> {
+        let mode = output.mode;
+        let native = mode != VideoMode::Baseline;
+        let attrs = native.then(|| native::attributes(mode)).transpose()?;
         let mut session: VTCompressionSessionRef = ptr::null();
         let status = unsafe {
             let mut spec = ptr::null();
-            if low_latency_fps.is_some() {
-                let key = kVTVideoEncoderSpecification_EnableLowLatencyRateControl;
+            if native || low_latency_fps.is_some() {
+                let key = if native {
+                    native::kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
+                } else {
+                    kVTVideoEncoderSpecification_EnableLowLatencyRateControl
+                };
                 let value = kCFBooleanTrue;
                 spec = CFDictionaryCreate(
                     ptr::null(),
@@ -703,16 +1032,20 @@ mod ffi {
                     &kCFTypeDictionaryValueCallBacks as *const _ as *const c_void,
                 );
                 if spec.is_null() {
-                    bail!("Cannot allocate low-latency encoder specification");
+                    bail!("Cannot allocate video encoder specification");
                 }
             }
             let status = VTCompressionSessionCreate(
                 ptr::null(),
                 i32::from(width),
                 i32::from(height),
-                K_CM_VIDEO_CODEC_TYPE_H264,
+                if mode.hevc() {
+                    u32::from_be_bytes(*b"hvc1")
+                } else {
+                    K_CM_VIDEO_CODEC_TYPE_H264
+                },
                 spec,
-                ptr::null(),
+                attrs.as_ref().map_or(ptr::null(), |a| a.0),
                 ptr::null(),
                 Some(output_callback),
                 Arc::as_ptr(&output).cast_mut().cast(),
@@ -726,13 +1059,20 @@ mod ffi {
         if status != 0 || session.is_null() {
             bail!("VTCompressionSessionCreate failed: OSStatus {status}");
         }
-        let guard = SessionGuard { session, output };
+        let guard = SessionGuard {
+            session,
+            output,
+            chroma: Vec::new(),
+        };
 
         // Real-time low-latency profile. Disable frame reordering so
         // every emitted frame is immediately decodable in order — RDP
         // does not tolerate B-frames or reorder delay.
         unsafe {
-            let real_time = if super::vt_real_time() {
+            if native {
+                native::configure(session, mode, fps)?;
+            }
+            let real_time = if native || super::vt_real_time() {
                 kCFBooleanTrue
             } else {
                 kCFBooleanFalse
@@ -749,11 +1089,13 @@ mod ffi {
             // change (keystroke / caret) renders "one behind" until you type
             // again. Best-effort: ignore if a VT version rejects the value.
             let _ = set_i32(session, kVTCompressionPropertyKey_MaxFrameDelayCount, 0);
-            set_string(
-                session,
-                kVTCompressionPropertyKey_ProfileLevel,
-                kVTProfileLevel_H264_Baseline_AutoLevel,
-            )?;
+            if !native {
+                set_string(
+                    session,
+                    kVTCompressionPropertyKey_ProfileLevel,
+                    kVTProfileLevel_H264_Baseline_AutoLevel,
+                )?;
+            }
             // Tag the bitstream's color space explicitly (BT.709). Without this
             // VideoToolbox leaves the SPS VUI under-specified and each decoder
             // guesses: FreeRDP guessed right, mstsc guessed wrong and raised the
@@ -809,6 +1151,9 @@ mod ffi {
         let prepared = unsafe { VTCompressionSessionPrepareToEncodeFrames(session) };
         if prepared != 0 {
             bail!("VTCompressionSessionPrepareToEncodeFrames failed: OSStatus {prepared}");
+        }
+        if native {
+            native::require_hardware(session)?;
         }
         Ok(guard)
     }
@@ -1219,16 +1564,8 @@ mod ffi {
         Ok(())
     }
 
-    // --- BGRA -> full-range YUV444 planar (AVC444 scoping benchmark) ---------
-    //
-    // Two reference implementations of full-resolution chroma conversion, kept
-    // side-by-side for an A/B perf decision before committing to AVC444's
-    // 2-encoder pipeline. Same BT.709 full-range matrix as the NV12 path.
-    // Neither is wired into encode_frame; they exist for the bench in
-    // videotoolbox::tests::bench_yuv444_full_range.
-    //
-    // Gated behind cfg(test) until AVC444 is actually wired up — they're
-    // dead code in a production build today.
+    // Native 4:4:4 uses the vImage converter. Keep the scalar version
+    // as a test oracle for the full-range BT.709 matrix.
 
     /// Scalar BGRA -> three full-resolution planar Y/Cb/Cr buffers. The matrix
     /// matches `bgra_to_nv12_full_range` exactly — the only difference is no
@@ -1269,7 +1606,6 @@ mod ffi {
         }
     }
 
-    #[cfg(test)]
     extern "C" {
         /// `vImageMatrixMultiply_ARGB8888ToPlanar8` (vImage Transform.h). One call
         /// per output plane. The matrix is `int16_t[4]` in source byte order; we
@@ -1293,30 +1629,22 @@ mod ffi {
     /// - Y  =  0.2126 R + 0.7152 G + 0.0722 B
     /// - Cb = -0.114572 R - 0.385428 G + 0.500000 B + 128
     /// - Cr =  0.500000 R - 0.454153 G - 0.045847 B + 128
-    #[cfg(test)]
     const DIVISOR: i32 = 16384; // 2^14
 
     // Y plane coefficients: [B, G, R, A] * Q14, no post-bias.
-    #[cfg(test)]
     const Y_MATRIX: [i16; 4] = [1183, 11718, 3483, 0]; // 0.0722, 0.7152, 0.2126, 0
-    #[cfg(test)]
     const Y_POST_BIAS: i32 = DIVISOR / 2; // rounding offset
 
     // Cb plane coefficients + 128*Q14 bias to recenter.
-    #[cfg(test)]
     const CB_MATRIX: [i16; 4] = [8192, -6315, -1877, 0]; // 0.5, -0.385428, -0.114572, 0
-    #[cfg(test)]
     const CB_POST_BIAS: i32 = 128 * DIVISOR + DIVISOR / 2;
 
     // Cr plane.
-    #[cfg(test)]
     const CR_MATRIX: [i16; 4] = [-751, -7440, 8192, 0]; // -0.045847, -0.454153, 0.5, 0
-    #[cfg(test)]
     const CR_POST_BIAS: i32 = 128 * DIVISOR + DIVISOR / 2;
 
     /// vImage BGRA -> three full-resolution planar Y/Cb/Cr buffers via three
     /// `vImageMatrixMultiply_ARGB8888ToPlanar8` calls (one per plane).
-    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bgra_to_yuv444_planar_vimage(
         bgra: &[u8],
@@ -1367,7 +1695,7 @@ mod ffi {
 
     #[allow(clippy::too_many_arguments)] // internal FFI helper; grouping into a struct adds no clarity
     pub(super) fn encode_frame(
-        guard: &SessionGuard,
+        guard: &mut SessionGuard,
         bgra: &[u8],
         width: u16,
         height: u16,
@@ -1377,6 +1705,10 @@ mod ffi {
         force_keyframe: bool,
         full_range: bool,
     ) -> Result<()> {
+        if guard.output.mode != VideoMode::Baseline {
+            let pixel = native::buffer(guard, bgra, stride, width.into(), height.into())?;
+            return submit_to_vt(guard, pixel.0, pts, fps, force_keyframe);
+        }
         // Full-range path feeds VT a `420f` (full-range NV12) buffer we fill
         // ourselves; otherwise hand VT BGRA and let it produce video-range YUV.
         let pixel_format = if full_range {
@@ -1505,6 +1837,9 @@ mod ffi {
                 ptr::null()
             };
 
+            if force_keyframe && frame_props.is_null() {
+                bail!("cannot allocate VT keyframe request");
+            }
             let mut info_flags: VTEncodeInfoFlags = 0;
             let encode_status = VTCompressionSessionEncodeFrame(
                 guard.session,
@@ -1567,9 +1902,13 @@ mod ffi {
             output.fail(status, info_flags);
             return;
         }
-        let Ok(frame) = extract_frame(sample_buffer) else {
-            output.fail(status, info_flags);
-            return;
+        let frame = match extract_frame(sample_buffer, output.mode) {
+            Ok(frame) => frame,
+            Err(error) => {
+                tracing::warn!(%error, mode = ?output.mode, "Invalid VideoToolbox sample");
+                output.fail(status, info_flags);
+                return;
+            }
         };
         tracing::trace!(
             pts = frame.pts,
@@ -1582,7 +1921,7 @@ mod ffi {
         }
     }
 
-    unsafe fn extract_frame(sbuf: CMSampleBufferRef) -> Result<EncodedFrame> {
+    unsafe fn extract_frame(sbuf: CMSampleBufferRef, mode: VideoMode) -> Result<EncodedFrame> {
         let bbuf = CMSampleBufferGetDataBuffer(sbuf);
         if bbuf.is_null() {
             bail!("CMSampleBufferGetDataBuffer returned null");
@@ -1612,7 +1951,8 @@ mod ffi {
             }
         }
 
-        // SPS/PPS come from the format description on keyframes.
+        // Native HEVC has VPS/SPS/PPS and its own CM accessor. Only
+        // the original AVC420 stream needs mstsc's SPS compatibility fix.
         let mut parameter_sets = Vec::new();
         if is_keyframe {
             let fmt = CMSampleBufferGetFormatDescription(sbuf);
@@ -1620,26 +1960,37 @@ mod ffi {
                 // Index 0 = SPS, 1 = PPS for H.264 (per Apple). We pull
                 // until we run out, so the code still works if a future
                 // SDK exposes more (e.g. SPS-Ext).
+                let get = if mode.hevc() {
+                    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex
+                } else {
+                    CMVideoFormatDescriptionGetH264ParameterSetAtIndex
+                };
                 let mut index = 0usize;
                 loop {
                     let mut ptr_out: *const u8 = ptr::null();
                     let mut size_out: usize = 0;
                     let mut count_out: usize = 0;
-                    let st = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    let mut prefix = 0i32;
+                    let st = get(
                         fmt,
                         index,
                         &mut ptr_out,
                         &mut size_out,
                         &mut count_out,
-                        ptr::null_mut(),
+                        &mut prefix,
                     );
                     if st != 0 || ptr_out.is_null() || size_out == 0 {
                         break;
                     }
+                    if prefix != 4 {
+                        bail!("unexpected NAL length field size {prefix}");
+                    }
                     let slice = std::slice::from_raw_parts(ptr_out, size_out);
-                    // Windows 10 mstsc shows a black screen unless the SPS
-                    // states the decode buffering (see h264_sps.rs).
-                    parameter_sets.push(crate::h264_sps::fix_parameter_set(slice));
+                    parameter_sets.push(if mode == VideoMode::Baseline {
+                        crate::h264_sps::fix_parameter_set(slice)
+                    } else {
+                        slice.to_vec()
+                    });
                     index += 1;
                     if count_out > 0 && index >= count_out {
                         break;
@@ -1648,6 +1999,21 @@ mod ffi {
             }
         }
 
+        if mode != VideoMode::Baseline && is_keyframe {
+            let types: &[u8] = if mode.hevc() { &[32, 33, 34] } else { &[7, 8] };
+            for &kind in types {
+                if !parameter_sets.iter().any(|nal| {
+                    let actual = if mode.hevc() {
+                        (nal[0] >> 1) & 63
+                    } else {
+                        nal[0] & 31
+                    };
+                    actual == kind
+                }) {
+                    bail!("missing {mode:?} parameter set {kind}");
+                }
+            }
+        }
         let pts = CMSampleBufferGetPresentationTimeStamp(sbuf).value;
         Ok(EncodedFrame {
             data,
@@ -2168,6 +2534,157 @@ mod tests {
                 cr_v[0]
             );
         }
+    }
+
+    #[test]
+    fn native_modes_are_explicit() {
+        use VideoMode::*;
+        assert_eq!(VideoMode::default(), Baseline);
+        for (id, mode) in [Baseline, High420, High444, Hevc420, Hevc444, Hevc444Fast]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(mode as usize, id);
+            assert_eq!(mode.hevc(), id >= 3);
+            assert_eq!(mode.full_chroma(), matches!(id, 2 | 4 | 5));
+        }
+        assert!(Encoder::new_with_mode(320, 240, 0, 4_000_000, 2., High420).is_err());
+    }
+
+    /// Requires a Mac supporting all native modes, plus ffprobe and ffmpeg on PATH.
+    /// No screen capture, files, server, or client session.
+    #[test]
+    #[ignore = "requires native 4:4:4 hardware profiles, ffprobe and ffmpeg"]
+    fn native_video_round_trip() -> Result<()> {
+        use anyhow::Context;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        use VideoMode::*;
+
+        let (w, h) = (642u16, 360u16); // padded rows
+        let stride = usize::from(w) * 4 + 12;
+        let mut input = vec![0; stride * usize::from(h)];
+        for (mode, profile) in [
+            (High420, "High"),
+            (High444, "High 4:4:4 Predictive"),
+            (Hevc420, "Main"),
+            (Hevc444, "Rext"),
+            (Hevc444Fast, "Rext"),
+        ] {
+            let mut enc = Encoder::new_with_mode(w, h, 60, 6_000_000, 2., mode)
+                .with_context(|| format!("creating {mode:?}"))?;
+            let rx = enc.take_receiver().unwrap();
+            let mut stream = Vec::new();
+            for i in 0..4 {
+                if i == 3 {
+                    enc.simulate_output_loss();
+                    assert_eq!(enc.recover_output(6_000_000)?, Some(3));
+                }
+                assert_eq!(enc.mode(), mode);
+                for row in input.chunks_exact_mut(stride) {
+                    for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let b = if (x + i).is_multiple_of(2) { 40 } else { 216 };
+                        px.copy_from_slice(&[b, 128, 128, 255]);
+                    }
+                }
+                enc.encode_bgra(&input, stride, i == 2)?;
+                // No future submission or flush should be needed to see a
+                // sparse update. Exercise an ordinary P frame and two IDRs.
+                let f = rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .with_context(|| format!("missing {mode:?} output {i}"))?;
+                assert_eq!(f.pts, i as i64);
+                assert_eq!(f.is_keyframe, i != 1, "{mode:?} frame {i}");
+                stream.extend(crate::h264::avcc_to_annex_b(
+                    &f.data,
+                    &f.parameter_sets,
+                    f.is_keyframe,
+                ));
+            }
+            enc.flush()?;
+            assert!(!enc.needs_repaint() && rx.try_recv().is_err());
+
+            let codec = if mode.hevc() { "hevc" } else { "h264" };
+            let decode = |program: &str, args: &[&str]| -> Result<Vec<u8>> {
+                let mut probe = Command::new(program)
+                    .args(["-v", "error", "-f", codec, "-i", "pipe:0"])
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                let mut stdin = probe.stdin.take().unwrap();
+                let bytes = stream.as_slice();
+                let out = std::thread::scope(|scope| {
+                    scope.spawn(move || stdin.write_all(bytes).unwrap());
+                    probe.wait_with_output()
+                })?;
+                assert!(
+                    out.status.success() && out.stderr.is_empty(),
+                    "{program}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                Ok(out.stdout)
+            };
+            let metadata = decode(
+                "ffprobe",
+                &["-count_frames", "-show_streams", "-of", "json"],
+            )?;
+            let info: serde_json::Value = serde_json::from_slice(&metadata)?;
+            let v = &info["streams"][0];
+            eprintln!(
+                "{mode:?} {} {} {}",
+                v["profile"], v["pix_fmt"], v["nb_read_frames"]
+            );
+            assert_eq!(v["codec_name"], codec);
+            assert_eq!(v["profile"], profile);
+            assert_eq!(v["width"], w);
+            assert_eq!(v["height"], h);
+            assert_eq!(v["color_range"], "pc");
+            assert_eq!(v["color_space"], "bt709");
+            assert_eq!(v["has_b_frames"], 0);
+            assert_eq!(v["nb_read_frames"], "4");
+            let format = if mode.full_chroma() {
+                "yuv444p"
+            } else {
+                "yuv420p"
+            };
+            assert_eq!(v["pix_fmt"].as_str().unwrap().replace('j', ""), format);
+
+            // A 4:4:4 bitstream can still contain subsampled input. Verify
+            // alternating blue stripes reverse on every decoded frame,
+            // including the first one after recovery.
+            if mode.full_chroma() {
+                let cb = decode(
+                    "ffmpeg",
+                    &[
+                        "-vf",
+                        "extractplanes=u",
+                        "-fps_mode",
+                        "passthrough",
+                        "-f",
+                        "rawvideo",
+                        "pipe:1",
+                    ],
+                )?;
+                let n = usize::from(w) * usize::from(h);
+                assert_eq!(cb.len(), 4 * n);
+                for (i, frame) in cb.chunks_exact(n).enumerate() {
+                    let contrast: i32 = frame
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|p| i32::from(p[1 - (i & 1)]) - i32::from(p[i & 1]))
+                        .sum::<i32>()
+                        / (n as i32 / 2);
+                    assert!(
+                        contrast > 20,
+                        "{mode:?} frame {i} lost Cb contrast: {contrast}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

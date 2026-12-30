@@ -48,6 +48,7 @@
 
 #![cfg(target_os = "macos")]
 
+mod private_video;
 mod progressive_output;
 
 use std::collections::VecDeque;
@@ -76,7 +77,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, trace, warn};
 
 use crate::refine::{self, Refine, RefineGate, Regions};
-use crate::videotoolbox::{EncodedFrame, Encoder};
+use crate::videotoolbox::{EncodedFrame, Encoder, VideoMode};
 
 /// Minimum spacing between "trickle" frames let through the EGFX-on-UDP
 /// backpressure gate while the client's frame-ack lag is over the threshold.
@@ -208,6 +209,7 @@ enum ShipTarget {
 }
 
 struct ConnectionContext {
+    video: private_video::Selection,
     server_handle: GfxServerHandle,
     encoder: Option<Encoder>,
     surface_id: Option<u16>,
@@ -456,6 +458,17 @@ fn post_attempt_zero_span(zeros: &VecDeque<Instant>, k: u64, now: Instant) -> Op
 }
 
 impl ConnectionContext {
+    fn shipping_mode(&self, target: ShipTarget, generation: &Arc<AtomicU64>) -> Option<VideoMode> {
+        let (current, encoder) = match target {
+            ShipTarget::Primary => (&self.shipped, self.encoder.as_ref()?),
+            ShipTarget::Extra(i) => {
+                let extra = self.extras.get(i)?;
+                (&extra.shipped, extra.encoder.as_ref()?)
+            }
+        };
+        Arc::ptr_eq(current, generation).then(|| encoder.mode())
+    }
+
     /// Every monitor's next frame is a keyframe: for events that concern the
     /// whole link (a tunnel recovery or move back to TCP, a resume, the end
     /// of an IDR backoff), not one monitor.
@@ -2919,7 +2932,7 @@ impl Gfx {
             // Lazy one-time setup on the first ready frame (creates the encoder
             // and spawns the ship thread).
             if ctx.surface_id.is_none() || ctx.encoder.is_none() {
-                self.setup_locked(ctx)?;
+                self.setup_locked(ctx, matches!(&frame, FrameInput::Bgra { .. }))?;
             }
             // Blank-presentation detector (the mstsc reconnect-blank): the client
             // is decoding + acking every frame (QoE reports flowing) but its
@@ -4046,7 +4059,7 @@ impl Gfx {
                 frames.push(f);
             }
             let n = frames.len() as u64;
-            if let Err(e) = self.ship_frames(&frames, target) {
+            if let Err(e) = self.ship_frames(&frames, target, &shipped) {
                 warn!(error = ?e, "EGFX ship_frames failed");
             }
             shipped.fetch_add(n, Ordering::Relaxed);
@@ -4055,7 +4068,7 @@ impl Gfx {
     }
 
     /// One-time per-connection surface + encoder setup. Caller holds `ctx`.
-    fn setup_locked(&self, ctx: &mut ConnectionContext) -> Result<()> {
+    fn setup_locked(&self, ctx: &mut ConnectionContext, bgra: bool) -> Result<()> {
         // Read the live session size once and pin it for this connection's
         // surface + encoder + ship-side regions.
         let (width, height) = self.desktop_size.get();
@@ -4193,13 +4206,32 @@ impl Gfx {
             // ceiling: equal to the ceiling unless the RTT seed lowered it
             // (slow link) or the controller already adjusted it (encoder
             // rebuild mid-connection).
-            let mut encoder = Encoder::new(
-                width,
-                height,
-                self.fps,
-                share_bps(ctx.adaptive_target_bps, ctx.primary_share),
-                self.keyframe_secs,
+            let mode = ctx.video.choose(
+                std::env::var("MACRDP_PRIVATE_VIDEO").as_deref() == Ok("1"),
+                bgra,
+                ctx.extras.is_empty(),
+                self.wire_format,
             )?;
+            let bps = share_bps(ctx.adaptive_target_bps, ctx.primary_share);
+            let mut encoder = if mode == VideoMode::Baseline {
+                Encoder::new(width, height, self.fps, bps, self.keyframe_secs)?
+            } else {
+                match Encoder::new_with_mode(width, height, self.fps, bps, self.keyframe_secs, mode)
+                {
+                    Ok(encoder) => encoder,
+                    Err(error) if ctx.video.can_fallback() => {
+                        warn!(
+                            ?mode,
+                            ?error,
+                            "Private video unavailable, using standard AVC420"
+                        );
+                        Encoder::new(width, height, self.fps, bps, self.keyframe_secs)?
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            let selected = encoder.mode();
+            ctx.video.lock(selected);
             // Hand VT's output channel to a dedicated ship thread (push model),
             // so encoded frames are sent the instant they're ready, off the
             // capture thread. The thread exits when the encoder is dropped (on
@@ -4211,7 +4243,9 @@ impl Gfx {
             ctx.refine.lock().unwrap().on_new_encoder();
             // Fresh throttle counters for this connection.
             ctx.submitted.store(0, Ordering::Relaxed);
-            ctx.shipped.store(0, Ordering::Relaxed);
+            // A late callback must never be shipped on a subsequent encoder,
+            // especially after changing the connection's negotiated format.
+            ctx.shipped = Arc::new(AtomicU64::new(0));
             let gfx = self.clone();
             let shipped = ctx.shipped.clone();
             std::thread::Builder::new()
@@ -4220,6 +4254,7 @@ impl Gfx {
                 .map_err(|e| anyhow!("EGFX: failed to spawn ship thread: {e}"))?;
             info!(
                 bitrate_bps = share_bps(ctx.adaptive_target_bps, ctx.primary_share),
+                video_mode = ?selected,
                 "EGFX VideoToolbox encoder initialized + ship thread started"
             );
         }
@@ -4600,7 +4635,12 @@ impl Gfx {
         Ok(())
     }
 
-    fn ship_frames(&self, frames: &[EncodedFrame], target: ShipTarget) -> Result<()> {
+    fn ship_frames(
+        &self,
+        frames: &[EncodedFrame],
+        target: ShipTarget,
+        generation: &Arc<AtomicU64>,
+    ) -> Result<()> {
         let (dvc_messages, egfx_channel_id) = {
             // Phase 1: read what we need out of `ctx`, then DROP the ctx lock
             // before touching `server_handle`. The inbound EGFX frame-ack path
@@ -4614,11 +4654,24 @@ impl Gfx {
             // few seconds" stall, far more likely once acks ride the UDP tunnel).
             // Cloning the `server_handle` Arc and releasing `ctx` first keeps the
             // lock order consistent (server_handle is never nested under ctx).
-            let (surface_id, width, height, epoch, server_handle, last_shipped, ship_times, refine) = {
+            let (
+                surface_id,
+                width,
+                height,
+                epoch,
+                server_handle,
+                last_shipped,
+                ship_times,
+                refine,
+                mode,
+            ) = {
                 let mut guard = self.ctx.lock().unwrap();
                 let ctx = guard
                     .as_mut()
                     .ok_or_else(|| anyhow!("EGFX: ctx vanished mid-submit"))?;
+                let Some(mode) = ctx.shipping_mode(target, generation) else {
+                    return Ok(());
+                };
                 let (surface_id, (width, height)) = match target {
                     ShipTarget::Primary => (
                         ctx.surface_id
@@ -4653,6 +4706,7 @@ impl Gfx {
                     ctx.last_shipped_frame_id.clone(),
                     ctx.ship_times.clone(),
                     refine,
+                    mode,
                 )
             };
             // The tiles each frame updates (lossless text refinement), or
@@ -4673,6 +4727,7 @@ impl Gfx {
                 .channel_id()
                 .ok_or_else(|| anyhow!("EGFX: channel_id not assigned"))?;
 
+            let mut batch = Vec::new();
             for (f, frame_regions) in frames.iter().zip(regions) {
                 // Rebuilt per frame because `Avc420Region` isn't `Copy`.
                 let region = match &frame_regions {
@@ -4691,7 +4746,19 @@ impl Gfx {
                 // the surface stays blank.
                 let ps_count = f.parameter_sets.len();
                 let ps_bytes: usize = f.parameter_sets.iter().map(Vec::len).sum();
-                let sent = server.send_avc420_frame(surface_id, &payload, &region, ts_ms);
+                let sent = if mode == VideoMode::Baseline {
+                    server.send_avc420_frame(surface_id, &payload, &region, ts_ms)
+                } else {
+                    // Reserve the normal frame and replace its empty body before
+                    // anything reaches DRDYNVC. Drain each triple individually.
+                    let sent = server.send_avc420_frame(surface_id, &[], &region, ts_ms);
+                    if sent.is_some() {
+                        let mut commands = server.drain_output();
+                        private_video::replace(&mut commands, surface_id, &region, &payload, mode)?;
+                        batch.append(&mut commands);
+                    }
+                    sent
+                };
                 // Record the newest shipped frame id for the UDP frame-ack-lag
                 // backpressure gate (`submit_bgra`), and stamp the ship time
                 // into the RTT ring so `on_frame_ack` can time this frame's
@@ -4733,7 +4800,14 @@ impl Gfx {
                     ),
                 }
             }
-            let out = (server.drain_output(), egfx_channel_id);
+            let out = (
+                if mode == VideoMode::Baseline {
+                    server.drain_output()
+                } else {
+                    batch
+                },
+                egfx_channel_id,
+            );
             drop(server);
             // The tiles these frames updated are now shown from H.264: they
             // wait for refinement (after a quiet time).
@@ -4755,6 +4829,15 @@ impl Gfx {
         let svc_messages =
             encode_dvc_messages(egfx_channel_id, dvc_messages, ChannelFlags::SHOW_PROTOCOL)
                 .map_err(|e| anyhow!("encode_dvc_messages failed: {e}"))?;
+        // The server lock is released. Recheck the generation before queuing.
+        let guard = self.ctx.lock().unwrap();
+        if guard
+            .as_ref()
+            .and_then(|ctx| ctx.shipping_mode(target, generation))
+            .is_none()
+        {
+            return Ok(());
+        }
         let sender = self
             .sender
             .lock()
@@ -4847,6 +4930,7 @@ impl Gfx {
             );
         }
         *self.ctx.lock().unwrap() = Some(ConnectionContext {
+            video: private_video::Selection::default(),
             server_handle: handle.clone(),
             encoder: None,
             surface_id: None,
@@ -5069,10 +5153,15 @@ impl GraphicsPipelineHandler for GfxHandler {
             unparsed = ?unparsed,
             "EGFX: client advertised capabilities"
         );
-        let newer_egfx_client =
-            advertises_egfx_beyond_mac_client(pdu.0.iter().map(|raw| raw.version.0));
-        let egfx_up_to_v10_6 = advertises_egfx_up_to_v10_6(pdu.0.iter().map(|raw| raw.version.0));
+        let versions = pdu
+            .0
+            .iter()
+            .map(|raw| raw.version.0)
+            .filter(|version| *version != private_video::VERSION);
+        let newer_egfx_client = advertises_egfx_beyond_mac_client(versions.clone());
+        let egfx_up_to_v10_6 = advertises_egfx_up_to_v10_6(versions);
         if let Some(ctx) = self.ctx.lock().unwrap().as_mut() {
+            ctx.video.advertise(pdu);
             ctx.client_supports_avc = supports_avc;
             ctx.newer_egfx_client = newer_egfx_client;
             ctx.egfx_up_to_v10_6 = egfx_up_to_v10_6;
@@ -5141,6 +5230,9 @@ impl GraphicsPipelineHandler for GfxHandler {
         let Some(ctx) = guard.as_mut() else {
             return true;
         };
+        if !ctx.video.negotiate(negotiated) {
+            return false;
+        }
         // The AVC-only path accepts a positive signal in any advertised
         // set. Only opt-in sessions choose between codecs using the
         // negotiated set. V10.1 carries no AVC flag of its own.
@@ -5392,7 +5484,7 @@ impl GraphicsPipelineHandler for StubHandler {
 /// Rewrite AVCC (4-byte length-prefixed NALs) to Annex-B (`00 00 00 01` start
 /// codes), prepending SPS/PPS on keyframes. Only used when `MACRDP_H264_ANNEXB`
 /// selects Annex-B framing.
-fn avcc_to_annex_b(avcc: &[u8], parameter_sets: &[Vec<u8>], is_keyframe: bool) -> Vec<u8> {
+pub(crate) fn avcc_to_annex_b(avcc: &[u8], parameter_sets: &[Vec<u8>], is_keyframe: bool) -> Vec<u8> {
     const START_CODE: [u8; 4] = [0, 0, 0, 1];
     let mut out = Vec::with_capacity(avcc.len() + 64);
 
