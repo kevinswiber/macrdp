@@ -143,6 +143,18 @@ src/runloop_thread.rs  Dedicated CFRunLoop-hosting std::thread with a
                        to deliver presenter callbacks. Wakes via a custom
                        CFRunLoopSource; one shared thread for the process
                        lifetime, started lazily on first submit().
+src/remote_audio.rs
+                  Optional deskout static channel for RDPSND. A two-byte
+                  [1, 1] renews playback readiness every 500 ms. Other
+                  requests release it. Replies report [1, active].
+                  The worker requires matching audio session ownership,
+                  a renewal within 1800 ms and a valid capture buffer
+                  within 1 s. Timeouts initiate teardown. System calls
+                  can delay its completion.
+src/remote_audio_output.m
+                  Private Core Audio aggregate and process tap with
+                  mutedWhenTapped. The reader discards its input. Only
+                  the ordinary capture stream supplies remote audio.
 src/audio.rs      RDPSND ← second SCK stream with system-audio capture,
                   rubato 48→44.1 kHz resample, latency-bounded. Ships raw
                   PCM by default, or AAC-LC via src/aac.rs (--enable-aac).

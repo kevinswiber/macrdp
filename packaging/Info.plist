@@ -40,6 +40,8 @@
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Allow macrdp to silence local app audio while an authorized remote desktop plays it. Disconnect to restore local sound.</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>macrdp uses AppleScript to forward macOS hotkeys (Spotlight, clipboard paste) on behalf of connected RDP clients.</string>
     <key>NSHumanReadableCopyright</key>

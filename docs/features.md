@@ -78,6 +78,29 @@ The pipeline: the client's PCM arrives over `AUDIO_INPUT` → macrdp writes it i
 
 **Menu-bar controller — tabbed Settings window.** The bundled `macrdpController.app` (menu-bar front-end that drives the LaunchAgent + `config.env`; `gui/Sources/macrdptray`) presents a real **tabbed Settings window** ("Show macrdp…") with a System-Settings-style sidebar (Status · Connection · Video · Audio · Display · Input · Redirection · Advanced · Permissions — also a **Section** menu, ⌘1–⌘9) instead of the old flat menu submenus. Settings edit an in-memory **draft** and apply in **one** server restart via **Apply/Revert** (rather than one restart per toggle); the tray menu is trimmed to Show / Start / Stop / Restart / Quit. The **Status** tab shows live server RAM/CPU/uptime (`ps`) + the connected client (`lsof` + the log fingerprint), and — when `--stats-endpoint` is on — the live bitrate/RTT/fps/frames from the endpoint above. The **Video** tab exposes the **H.264 bitrate ceiling** (via the new `BITRATE` config key → `--bitrate`) + the adaptive-bitrate toggle. The **Display** tab has a **Lock while away** section for `--lock-on-disconnect` + `--auto-unlock` (the `LOCK_ON_DISCONNECT` / `AUTO_UNLOCK` keys) — both greyed out and cleared unless a Detach/Blank headless mode is picked, since the server ignores them without one, and an orange warning when the lock is on without auto-unlock, because a remote-only Mac is unreachable once it locks. Plus an **About macrdp** panel (version + status). The controller needs no TCC grants of its own.
 
+## Optional remote-only playback
+
+By default the Mac keeps playing sound. Set `MACRDP_REMOTE_AUDIO_ONLY=1`
+only if every user who can connect may temporarily silence **all Mac app
+output, including alerts**. On macOS 14.2 or later, a compatible client
+can request this over the private `deskout` channel. macOS may ask for
+system audio access. Ordinary RDPSND clients keep their existing behavior.
+
+The server keeps sending ScreenCaptureKit audio. A private Core Audio tap
+suppresses local playback while the client reports a working player.
+The server releases the tap on disconnect, loss of the client's signal,
+suppressed display output or stalled capture. Setup failure leaves local
+playback enabled. This feature never changes the Mac volume or default
+device. Sound can play locally during setup and when the connection fails.
+An active tap cannot guarantee silence on every device or audible output
+at the client.
+
+During a pending or active request, a busy output device and digital
+silence alone cannot trigger an audio stream rebuild. A rebuild would
+briefly restore local sound. If playback never starts after a display
+change, use Ctrl+Alt+Shift+R to resync audio and video. Wait for the
+client to confirm the route again before playing anything sensitive.
+
 ## Optional native video profiles
 
 With `MACRDP_PRIVATE_VIDEO=1`, a compatible client can request a hardware

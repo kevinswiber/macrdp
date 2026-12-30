@@ -20,6 +20,13 @@ fn main() {
         .file("src/adaptive_mirror/panel.c")
         .compile("macrdp_panel");
 
+    println!("cargo:rerun-if-changed=src/remote_audio_output.m");
+    cc::Build::new()
+        .file("src/remote_audio_output.m")
+        .flag("-fobjc-arc")
+        .compile("macrdp_remote_output");
+    println!("cargo:rustc-link-lib=framework=CoreAudio");
+
     // Compile the USB-redirection Obj-C shim (Phase-1b UserHCI spike) and link
     // the public IOUSBHost framework. macOS-only; the module's non-macOS stub
     // never references the extern, so Linux CI builds without any of this.

@@ -38,6 +38,7 @@ type AudioSender = Arc<Mutex<Option<mpsc::Sender<AudioWave>>>>;
 #[derive(Debug)]
 pub struct MacRdpsnd {
     sender: Sender,
+    remote_audio: Option<crate::remote_audio::Factory>,
     /// Dedicated bounded channel for Wave PDUs. Set by ironrdp-server
     /// via `set_audio_sender`. When present, the capture loop sends
     /// every Wave directly here, bypassing the unified `ServerEvent`
@@ -82,6 +83,7 @@ pub struct MacRdpsnd {
 impl MacRdpsnd {
     pub fn new(
         display_suppressed: Option<crate::capture::SuppressedFlag>,
+        remote_audio: Option<crate::remote_audio::Factory>,
         mute_on_minimize: bool,
         enable_aac: bool,
         aac_bitrate: u32,
@@ -89,6 +91,7 @@ impl MacRdpsnd {
     ) -> Self {
         Self {
             sender: Arc::new(Mutex::new(None)),
+            remote_audio,
             audio_sender: Arc::new(Mutex::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
             display_suppressed,
@@ -114,6 +117,7 @@ impl SoundServerFactory for MacRdpsnd {
         let formats = server_audio_formats(self.enable_aac, self.aac_bitrate);
         Box::new(MacRdpsndBackend {
             sender: self.sender.clone(),
+            remote_audio: self.remote_audio.as_ref().map(|f| f.build_session()),
             audio_sender: self.audio_sender.clone(),
             generation: self.generation.clone(),
             my_gen: 0,
@@ -178,6 +182,7 @@ fn aac_format(bitrate: u32) -> AudioFormat {
 #[derive(Debug)]
 struct MacRdpsndBackend {
     sender: Sender,
+    remote_audio: Option<crate::remote_audio::Session>,
     audio_sender: AudioSender,
     generation: Arc<AtomicU64>,
     // Generation claimed by this backend's capture loop, 0 until `start()`.
@@ -234,6 +239,7 @@ impl RdpsndServerHandler for MacRdpsndBackend {
         // connection sees the bump on its next iteration and exits, so it
         // never feeds the shared event channel alongside this one.
         self.my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let remote_audio = self.remote_audio.as_ref().map(|session| session.start());
 
         let sender = self.sender.clone();
         let audio_sender = self.audio_sender.clone();
@@ -270,6 +276,7 @@ impl RdpsndServerHandler for MacRdpsndBackend {
                     if let Err(e) = capture_loop(
                         sender,
                         audio_sender,
+                        remote_audio,
                         generation,
                         my_gen,
                         display_suppressed,
@@ -284,11 +291,14 @@ impl RdpsndServerHandler for MacRdpsndBackend {
                     }
                 });
             })
-            .expect("spawn audio capture thread");
+            .map_err(|e| Box::new(e) as Box<dyn RdpsndError>)?;
         Ok(())
     }
 
     fn stop(&mut self) {
+        if let Some(session) = &self.remote_audio {
+            session.stop();
+        }
         // Retire our capture loop, but only if it is still the active one — a
         // newer connection may have already superseded us.
         let _ = self.generation.compare_exchange(
@@ -380,6 +390,7 @@ async fn audio_filter(
 async fn capture_loop(
     sender: Sender,
     audio_sender: AudioSender,
+    remote_audio: Option<crate::remote_audio::Capture>,
     generation: Arc<AtomicU64>,
     my_gen: u64,
     display_suppressed: Option<crate::capture::SuppressedFlag>,
@@ -539,6 +550,12 @@ async fn capture_loop(
             continue 'reconnect;
         }
         stale.stream_started();
+        let stop_capture = || {
+            if let Some(remote) = &remote_audio {
+                remote.buffer(false);
+            }
+            let _ = stream.stop_capture();
+        };
         debug!(my_gen, "audio capture started");
         // A fresh format line per (re)start doubles as a "stream healthy again"
         // marker in the log.
@@ -551,7 +568,7 @@ async fn capture_loop(
         loop {
             if generation.load(Ordering::SeqCst) != my_gen {
                 debug!(my_gen, "audio capture loop superseded; exiting");
-                let _ = stream.stop_capture();
+                stop_capture();
                 break 'reconnect;
             }
             // Manual A/V resync hotkey (Ctrl+Alt+Shift+R, set in input.rs via
@@ -565,7 +582,7 @@ async fn capture_loop(
             // before that can go on delivering only zeros (live 2026-11-30),
             // so bind again to the settled display.
             if crate::REBIND_AUDIO.swap(false, Ordering::Relaxed) {
-                let _ = stream.stop_capture();
+                stop_capture();
                 consecutive_failures = 0;
                 match audio_filter(target_display_id).await {
                     Ok(f) => filter = f,
@@ -579,7 +596,7 @@ async fn capture_loop(
                 continue 'reconnect;
             }
             if crate::RESYNC_AUDIO.swap(false, Ordering::Relaxed) {
-                let _ = stream.stop_capture();
+                stop_capture();
                 consecutive_failures = 0;
                 info!(
                     my_gen,
@@ -591,7 +608,7 @@ async fn capture_loop(
                 // SCK stopped delivering. Stop, back off, and rebuild rather
                 // than ending the loop (which would silence audio for the rest
                 // of the session).
-                let _ = stream.stop_capture();
+                stop_capture();
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 let backoff = backoff_ms(consecutive_failures);
                 warn!(
@@ -627,6 +644,9 @@ async fn capture_loop(
             }
 
             let Some(list) = sample.audio_buffer_list() else {
+                if let Some(remote) = &remote_audio {
+                    remote.buffer(false);
+                }
                 continue;
             };
 
@@ -635,6 +655,16 @@ async fn capture_loop(
             // SCK rate, accumulate into the resampler input buffer, then emit
             // resampled chunks as interleaved 16-bit stereo at SAMPLE_RATE.
             let (in_left, in_right) = float_list_to_planar_f32_stereo(&list);
+            // Observe SCK before the silence gate. Idle output still delivers
+            // valid buffers, even though there are no RDPSND waves to send.
+            if let Some(remote) = &remote_audio {
+                let valid = !in_left.is_empty()
+                    && sample.format_description().is_some_and(|fd| {
+                        fd.audio_sample_rate() == Some(f64::from(SCK_SAMPLE_RATE))
+                            && fd.audio_channel_count() == Some(u32::from(CHANNELS))
+                    });
+                remote.buffer(valid);
+            }
             if in_left.is_empty() {
                 continue;
             }
@@ -648,12 +678,16 @@ async fn capture_loop(
                     "audio: first audible samples from the capture stream"
                 );
             }
-            if stale.observe(
-                std::time::Instant::now(),
-                all_zero,
-                crate::audio_stale::output_playing,
-            ) {
-                let _ = stream.stop_capture();
+            if stale.observe(std::time::Instant::now(), all_zero, || {
+                if remote_audio
+                    .as_ref()
+                    .is_some_and(|route| !route.allow_silence_probe())
+                {
+                    return None;
+                }
+                crate::audio_stale::output_playing()
+            }) {
+                stop_capture();
                 consecutive_failures = 0;
                 match audio_filter(target_display_id).await {
                     Ok(f) => filter = f,
@@ -882,6 +916,7 @@ async fn capture_loop(
 async fn capture_loop(
     _sender: Sender,
     _audio_sender: AudioSender,
+    _remote_audio: Option<crate::remote_audio::Capture>,
     _generation: Arc<AtomicU64>,
     _my_gen: u64,
     _display_suppressed: Option<crate::capture::SuppressedFlag>,

@@ -56,6 +56,7 @@ mod reaper;
 mod refine;
 mod relay_limit;
 mod relay_socket;
+mod remote_audio;
 #[cfg(target_os = "macos")]
 mod runloop_thread;
 mod shield;
@@ -4843,8 +4844,10 @@ async fn async_main() -> Result<()> {
             Box::new(clipboard::MacCliprdr::new())
         }
     };
+    let remote_audio = remote_audio::Factory::from_env(display_suppressed.clone());
     let sound: Box<dyn ironrdp_server::SoundServerFactory> = Box::new(audio::MacRdpsnd::new(
         Some(display_suppressed.clone()),
+        remote_audio.clone(),
         !args.no_mute_on_minimize,
         args.enable_aac,
         args.aac_bitrate,
@@ -5041,7 +5044,7 @@ async fn async_main() -> Result<()> {
         }
     });
 
-    let mut server = RdpServer::builder()
+    let mut builder = RdpServer::builder()
         .with_addr(args.bind)
         .with_hybrid(tls, spki_der)
         .with_input_handler(input_handler)
@@ -5064,8 +5067,11 @@ async fn async_main() -> Result<()> {
         // in the listen backlog until the first disconnects.
         .with_connection_policy(ironrdp_server::ConnectionPolicy::Preempt)
         .with_max_static_channel_message_size(MAX_STATIC_CHANNEL_MESSAGE)
-        .with_max_dynamic_channel_message_size(MAX_DYNAMIC_CHANNEL_MESSAGE)
-        .build();
+        .with_max_dynamic_channel_message_size(MAX_DYNAMIC_CHANNEL_MESSAGE);
+    if let Some(factory) = remote_audio {
+        builder = builder.with_static_channel_factory(Box::new(factory));
+    }
+    let mut server = builder.build();
     if let Some(deferred) = &deferred_setup {
         let _ = deferred
             .disconnect
