@@ -94,6 +94,29 @@ fn vt_real_time() -> bool {
     )
 }
 
+/// Try low-latency rate control only on request. The encoder choice is a
+/// creation-time constraint. A failed property or prepare call must drop
+/// that session before we retry with the normal encoder.
+fn with_rate_control<T>(
+    requested: bool,
+    fps: u32,
+    mut create: impl FnMut(Option<i32>) -> Result<T>,
+) -> Result<T> {
+    if requested && fps > 0 {
+        let rate = i32::try_from(fps)?;
+        match create(Some(rate)) {
+            Ok(session) => {
+                tracing::info!(fps, "VideoToolbox low-latency rate control enabled");
+                return Ok(session);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "VideoToolbox low-latency setup failed, retrying normally");
+            }
+        }
+    }
+    create(None)
+}
+
 /// Whether the periodic keyframe is due: `frames_since_keyframe` counts the
 /// last keyframe, so with an interval of N the keyframes land on frames
 /// 0, N, 2N, … Pure; unit-tested.
@@ -129,8 +152,17 @@ impl Encoder {
         // Keyframe interval is a frame count; derive it from the requested
         // seconds and the frame rate. At least 1 (every frame an IDR).
         let keyframe_frames = (f64::from(fps) * f64::from(keyframe_secs)).round().max(1.0) as u32;
-        let session =
-            ffi::create_session(width, height, bitrate_bps, VT_KEYFRAME_BACKSTOP, tx_ptr)?;
+        let requested = std::env::var("MACRDP_VT_LOW_LATENCY").as_deref() == Ok("1");
+        let session = with_rate_control(requested, fps, |rate| {
+            ffi::create_session(
+                width,
+                height,
+                bitrate_bps,
+                VT_KEYFRAME_BACKSTOP,
+                tx_ptr,
+                rate,
+            )
+        })?;
         Ok(Self {
             inner: session,
             rx: Some(rx),
@@ -215,6 +247,7 @@ impl Encoder {
         } else {
             self.frames_since_keyframe.saturating_add(1)
         };
+        tracing::trace!(pts, "VT submit BGRA");
         ffi::encode_frame(
             &self.inner,
             bgra,
@@ -409,6 +442,8 @@ mod ffi {
 
         // Constant string handles for VT property keys + profile levels.
         // These are global symbols, dereferenced for the actual CFStringRef.
+        static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: CFStringRef;
+        static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
         pub(super) static kVTCompressionPropertyKey_RealTime: CFStringRef;
         pub(super) static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
         pub(super) static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
@@ -576,21 +611,42 @@ mod ffi {
         bitrate_bps: u32,
         keyframe_frames: u32,
         tx_ctx: *mut c_void,
+        low_latency_fps: Option<i32>,
     ) -> Result<SessionGuard> {
         let mut session: VTCompressionSessionRef = ptr::null();
         let status = unsafe {
-            VTCompressionSessionCreate(
+            let mut spec = ptr::null();
+            if low_latency_fps.is_some() {
+                let key = kVTVideoEncoderSpecification_EnableLowLatencyRateControl;
+                let value = kCFBooleanTrue;
+                spec = CFDictionaryCreate(
+                    ptr::null(),
+                    &key,
+                    &value,
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks as *const _ as *const c_void,
+                    &kCFTypeDictionaryValueCallBacks as *const _ as *const c_void,
+                );
+                if spec.is_null() {
+                    bail!("Cannot allocate low-latency encoder specification");
+                }
+            }
+            let status = VTCompressionSessionCreate(
                 ptr::null(),
                 i32::from(width),
                 i32::from(height),
                 K_CM_VIDEO_CODEC_TYPE_H264,
-                ptr::null(),
+                spec,
                 ptr::null(),
                 ptr::null(),
                 Some(output_callback),
                 tx_ctx,
                 &mut session,
-            )
+            );
+            if !spec.is_null() {
+                CFRelease(spec);
+            }
+            status
         };
         if status != 0 || session.is_null() {
             bail!("VTCompressionSessionCreate failed: OSStatus {status}");
@@ -670,6 +726,9 @@ mod ffi {
                 kVTCompressionPropertyKey_MaxKeyFrameInterval,
                 keyframe_frames.max(1) as i32,
             )?;
+            if let Some(rate) = low_latency_fps {
+                set_i32(session, kVTCompressionPropertyKey_ExpectedFrameRate, rate)?;
+            }
         }
 
         let prepared = unsafe { VTCompressionSessionPrepareToEncodeFrames(session) };
@@ -1433,6 +1492,12 @@ mod ffi {
         let Ok(frame) = extract_frame(sample_buffer) else {
             return;
         };
+        tracing::trace!(
+            pts = frame.pts,
+            key = frame.is_keyframe,
+            bytes = frame.data.len(),
+            "VT encoded"
+        );
         let _ = tx.send(frame);
     }
 
@@ -1515,6 +1580,46 @@ mod ffi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_latency_is_opt_in_and_uses_session_rate() {
+        for (enabled, fps, expected) in [
+            (false, 60, None),
+            (true, 0, None),
+            (true, 30, Some(30)),
+            (true, 60, Some(60)),
+        ] {
+            let mut attempts = Vec::new();
+            with_rate_control(enabled, fps, |rate| {
+                attempts.push(rate);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(attempts, [expected]);
+        }
+    }
+
+    #[test]
+    fn low_latency_failure_retries_once_without_either_setting() {
+        let mut attempts = Vec::new();
+        let result = with_rate_control(true, 60, |rate| {
+            attempts.push(rate);
+            if rate.is_some() {
+                bail!("unsupported encoder");
+            }
+            Ok(123)
+        });
+        assert_eq!(attempts, [Some(60), None]);
+        assert_eq!(result.unwrap(), 123);
+        let error = with_rate_control::<()>(true, 30, |rate| {
+            if rate.is_some() {
+                bail!("unsupported encoder");
+            }
+            bail!("normal session failed")
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "normal session failed");
+    }
 
     /// Round-trip sanity test. Creates a session, encodes a single
     /// solid-color BGRA frame, drains the channel, and asserts that
