@@ -22,7 +22,8 @@
 #![cfg(target_os = "macos")]
 
 use std::ffi::c_void;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 
 use anyhow::{anyhow, bail, Result};
 
@@ -43,6 +44,29 @@ pub struct EncodedFrame {
     pub parameter_sets: Vec<Vec<u8>>,
 }
 
+/// One output queue for the lifetime of an encoder, even across VT
+/// session replacement. VT can call back inline before submission returns.
+/// Never take a graphics or capture lock from the callback.
+struct Output {
+    tx: mpsc::Sender<EncodedFrame>,
+    delivered: AtomicU64,
+    failed: AtomicBool,
+}
+
+impl Output {
+    fn fail(&self, status: i32, flags: u32) {
+        // The synchronous flag and callback can report the same loss.
+        // Mark this chain unusable exactly once, without guessing a PTS.
+        if !self.failed.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                status,
+                flags,
+                "VideoToolbox lost output, scheduling encoder recovery"
+            );
+        }
+    }
+}
+
 pub struct Encoder {
     inner: ffi::SessionGuard,
     /// VideoToolbox output channel. `Option` because the push pipeline
@@ -50,10 +74,8 @@ pub struct Encoder {
     /// dedicated ship thread; once taken, `drain`/`flush` are no-ops here. Tests
     /// keep it and use `flush`.
     rx: Option<mpsc::Receiver<EncodedFrame>>,
-    /// Heap-allocated sender pointed at by VT's `outputCallbackRefCon`.
-    /// Owned here so it outlives the session; freed when the session is
-    /// invalidated in `Drop`.
-    _tx_ctx: Box<mpsc::Sender<EncodedFrame>>,
+    /// Limit automatic idle retries if a device repeatedly fails.
+    retried: bool,
     width: u16,
     height: u16,
     next_pts: i64,
@@ -136,11 +158,11 @@ impl Encoder {
         keyframe_secs: f32,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<EncodedFrame>();
-        // The callback receives the raw `*mut Sender` and clones it per
-        // delivery — see `ffi::output_callback`. Keep the original Box
-        // alive on the Encoder so the pointer stays valid.
-        let tx_box = Box::new(tx);
-        let tx_ptr = Box::as_ref(&tx_box) as *const mpsc::Sender<EncodedFrame> as *mut c_void;
+        let output = Arc::new(Output {
+            tx,
+            delivered: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+        });
 
         // Default to full-range NV12 — verified to fix mstsc's washed/lighter
         // image while keeping FreeRDP correct. Opt back out to video-range (let
@@ -159,14 +181,14 @@ impl Encoder {
                 height,
                 bitrate_bps,
                 VT_KEYFRAME_BACKSTOP,
-                tx_ptr,
+                output.clone(),
                 rate,
             )
         })?;
         Ok(Self {
             inner: session,
             rx: Some(rx),
-            _tx_ctx: tx_box,
+            retried: false,
             width,
             height,
             next_pts: 0,
@@ -176,6 +198,53 @@ impl Encoder {
             // Due at once: the first frame is a keyframe either way.
             frames_since_keyframe: keyframe_frames,
         })
+    }
+
+    /// A quiet desktop may have no fresh captures to trigger the fallback.
+    pub fn needs_repaint(&self) -> bool {
+        !self.retried && self.inner.output.failed.load(Ordering::Acquire)
+    }
+
+    /// A genuine new capture earns one more retained-frame retry.
+    pub fn note_fresh_capture(&mut self) {
+        self.retried = false;
+    }
+
+    /// Called before the in-flight gate, even if every slot is occupied.
+    /// Reuse the FIFO and monotonically increasing PTS. Frames already in the
+    /// queue still count against the cap until the ship thread handles them.
+    /// The next submission starts an independent standard H.264 stream.
+    pub fn recover_output(&mut self, bitrate_bps: u32) -> Result<Option<u64>> {
+        let output = &self.inner.output;
+        if !output.failed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        self.retried = true;
+        let replacement = ffi::create_session(
+            self.width,
+            self.height,
+            bitrate_bps,
+            VT_KEYFRAME_BACKSTOP,
+            output.clone(),
+            None,
+        )?;
+        // Invalidate the old VT session before reopening its output gate.
+        // No frames have been submitted to the replacement yet.
+        self.inner = replacement;
+        let output = &self.inner.output;
+        let delivered = output.delivered.load(Ordering::Acquire);
+        output.failed.store(false, Ordering::Release);
+        self.frames_since_keyframe = self.keyframe_interval;
+        tracing::info!(
+            delivered,
+            "VideoToolbox restarted with standard rate control"
+        );
+        Ok(Some(delivered))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_output_loss(&self) {
+        self.inner.output.fail(0, ffi::FRAME_DROPPED);
     }
 
     /// Take the VideoToolbox output receiver, to run it on a dedicated ship
@@ -358,7 +427,11 @@ mod ffi {
     use anyhow::{anyhow, bail, Result};
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::mpsc;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    // kVTEncodeInfo_FrameDropped (VTErrors.h).
+    pub(super) const FRAME_DROPPED: u32 = 1 << 1;
 
     pub(super) type OSStatus = i32;
     pub(super) type Boolean = u8;
@@ -590,6 +663,8 @@ mod ffi {
     /// counterpart to `VTCompressionSessionCreate`'s implicit retain.
     pub(super) struct SessionGuard {
         pub(super) session: VTCompressionSessionRef,
+        // VT borrows this until SessionGuard::drop invalidates the session.
+        pub(super) output: Arc<super::Output>,
     }
 
     impl Drop for SessionGuard {
@@ -610,7 +685,7 @@ mod ffi {
         height: u16,
         bitrate_bps: u32,
         keyframe_frames: u32,
-        tx_ctx: *mut c_void,
+        output: Arc<super::Output>,
         low_latency_fps: Option<i32>,
     ) -> Result<SessionGuard> {
         let mut session: VTCompressionSessionRef = ptr::null();
@@ -640,7 +715,7 @@ mod ffi {
                 ptr::null(),
                 ptr::null(),
                 Some(output_callback),
-                tx_ctx,
+                Arc::as_ptr(&output).cast_mut().cast(),
                 &mut session,
             );
             if !spec.is_null() {
@@ -651,7 +726,7 @@ mod ffi {
         if status != 0 || session.is_null() {
             bail!("VTCompressionSessionCreate failed: OSStatus {status}");
         }
-        let guard = SessionGuard { session };
+        let guard = SessionGuard { session, output };
 
         // Real-time low-latency profile. Disable frame reordering so
         // every emitted frame is immediately decodable in order — RDP
@@ -1443,6 +1518,9 @@ mod ffi {
             if !frame_props.is_null() {
                 CFRelease(frame_props);
             }
+            if encode_status != 0 || info_flags & FRAME_DROPPED != 0 {
+                guard.output.fail(encode_status, info_flags);
+            }
             if encode_status != 0 {
                 Err(anyhow!(
                     "VTCompressionSessionEncodeFrame failed: OSStatus {encode_status}"
@@ -1470,26 +1548,27 @@ mod ffi {
         Ok(())
     }
 
-    /// VT output callback. Runs on a VT-internal thread; gets a pointer
-    /// back to the `mpsc::Sender<EncodedFrame>` we stashed in
-    /// `outputCallbackRefCon`. We clone the sender per delivery so its
-    /// lifetime is tied to the Encoder, not the callback.
+    /// The session guard owns the callback context. On failure discard
+    /// dependent pictures until a fresh encoder starts with a keyframe.
     unsafe extern "C" fn output_callback(
         output_callback_ref_con: *mut c_void,
         _source_frame_ref_con: *mut c_void,
         status: OSStatus,
-        _info_flags: VTEncodeInfoFlags,
+        info_flags: VTEncodeInfoFlags,
         sample_buffer: CMSampleBufferRef,
     ) {
-        if status != 0 || sample_buffer.is_null() || output_callback_ref_con.is_null() {
-            // TODO(phase-2-step-2): surface this via the channel as an
-            // error variant so the EGFX bridge can react (drop session,
-            // request keyframe, etc.). Silently dropping is fine for the
-            // scaffold only.
+        let Some(output) = output_callback_ref_con.cast::<super::Output>().as_ref() else {
+            return;
+        };
+        if output.failed.load(Ordering::Acquire) {
             return;
         }
-        let tx = &*(output_callback_ref_con as *const mpsc::Sender<EncodedFrame>);
+        if status != 0 || info_flags & FRAME_DROPPED != 0 || sample_buffer.is_null() {
+            output.fail(status, info_flags);
+            return;
+        }
         let Ok(frame) = extract_frame(sample_buffer) else {
+            output.fail(status, info_flags);
             return;
         };
         tracing::trace!(
@@ -1498,7 +1577,9 @@ mod ffi {
             bytes = frame.data.len(),
             "VT encoded"
         );
-        let _ = tx.send(frame);
+        if output.tx.send(frame).is_ok() {
+            output.delivered.fetch_add(1, Ordering::Release);
+        }
     }
 
     unsafe fn extract_frame(sbuf: CMSampleBufferRef) -> Result<EncodedFrame> {
@@ -1619,6 +1700,34 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(error.to_string(), "normal session failed");
+    }
+
+    #[test]
+    fn recovery_counts_only_output_delivered_to_the_same_queue() -> Result<()> {
+        let mut enc = Encoder::new(320, 240, 60, 2_000_000, 2.0)?;
+        let rx = enc.take_receiver().unwrap();
+        let input = vec![0; 320 * 240 * 4];
+        enc.encode_bgra(&input, 320 * 4, false)?;
+        enc.flush()?;
+        // Keep frame 0 in the FIFO. A synchronous drop and callback for
+        // the same picture must cause just one restart.
+        enc.simulate_output_loss();
+        enc.simulate_output_loss();
+        assert!(enc.needs_repaint());
+        assert_eq!(enc.recover_output(2_000_000)?, Some(1));
+        assert_eq!(enc.recover_output(2_000_000)?, None);
+        enc.encode_bgra(&input, 320 * 4, false)?;
+        enc.flush()?;
+        let first = rx.recv_timeout(std::time::Duration::from_secs(2))?;
+        let next = rx.recv_timeout(std::time::Duration::from_secs(2))?;
+        assert_eq!((first.pts, next.pts), (0, 1));
+        assert!(next.is_keyframe && next.parameter_sets.len() >= 2);
+        enc.simulate_output_loss();
+        assert!(!enc.needs_repaint(), "retries at idle must be bounded");
+        enc.note_fresh_capture();
+        assert!(enc.needs_repaint());
+        assert_eq!(enc.recover_output(2_000_000)?, Some(2));
+        Ok(())
     }
 
     /// Round-trip sanity test. Creates a session, encodes a single

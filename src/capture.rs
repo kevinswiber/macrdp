@@ -3768,19 +3768,25 @@ pub(crate) mod macos {
                     }
                 }
 
-                // After negotiation a static desktop may have no new SCK
-                // samples. Repaint directly on the confirmed Progressive
-                // surface, without entering the legacy negotiation fallback.
+                // After negotiation a static desktop may have no more SCK
+                // samples. Repaint a confirmed surface from the retained
+                // capture, outside the legacy negotiation fallback.
                 if self.first_egfx_frame_sent && !self.pending_resize.has_pending() {
                     if let (Some(gfx), Some(pb)) = (&self.gfx, &self.last_frame) {
-                        if gfx.progressive_repaint_pending(self.was_suppressed) {
+                        if gfx.retained_repaint_pending(self.was_suppressed) {
                             self.was_suppressed = false;
+                            // An AVC idle retry must get past TCP ack pacing.
+                            // Follow it with the normal finite presentation flush.
+                            let avc = !gfx.progressive_active();
                             self.flush_remaining = 0;
-                            if let Err(error) = submit_to_gfx(gfx, pb, self.nv12, true, false) {
-                                // A stale buffer may no longer fit after resize.
-                                // The next fresh capture still owes a keyframe.
-                                self.last_frame = None;
-                                tracing::warn!(%error, "Progressive repaint failed");
+                            match submit_to_gfx(gfx, pb, self.nv12, true, avc) {
+                                Ok(true) if avc => self.flush_remaining = self.flush_frames,
+                                Ok(_) => {}
+                                Err(error) => {
+                                    // The retained frame may be stale after a resize.
+                                    self.last_frame = None;
+                                    tracing::warn!(%error, "EGFX repaint failed");
+                                }
                             }
                         }
                     }

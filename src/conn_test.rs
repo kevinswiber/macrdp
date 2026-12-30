@@ -3181,8 +3181,8 @@ async fn progressive_session(motion: bool) -> Result<()> {
                     // A client restore on a completely static screen. The
                     // retained pixels must repaint even with an empty diff.
                     gfx.pause_progressive();
-                    assert!(!gfx.progressive_repaint_pending(false));
-                    assert!(gfx.progressive_repaint_pending(true));
+                    assert!(!gfx.retained_repaint_pending(false));
+                    assert!(gfx.retained_repaint_pending(true));
                 } else if frame == 3 {
                     // Keep the confirmed graphics channel across a rotation.
                     size.set(HEIGHT, WIDTH);
@@ -3200,7 +3200,7 @@ async fn progressive_session(motion: bool) -> Result<()> {
                         .collect()
                 };
                 assert!(gfx.submit_bgra(&pixels, stride, false, false)?);
-                assert!(!gfx.progressive_repaint_pending(false));
+                assert!(!gfx.retained_repaint_pending(false));
                 pump_until(
                     &mut framed,
                     &mut channels,
@@ -3279,7 +3279,7 @@ async fn progressive_session(motion: bool) -> Result<()> {
                         18 => pixels.clone_from(&screen_c),
                         _ => {
                             gfx.pause_progressive();
-                            assert!(gfx.progressive_repaint_pending(true));
+                            assert!(gfx.retained_repaint_pending(true));
                         }
                     }
                     assert!(gfx.submit_bgra(&pixels, stride, false, false)?);
