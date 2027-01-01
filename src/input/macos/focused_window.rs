@@ -45,7 +45,7 @@ impl std::fmt::Debug for Request {
 // NSWorkspace.frontmostApplication can stay pinned to the first app for
 // the lifetime of the server. Read the live front process at the tap and
 // again on the AX worker. Never guess a window from the MRU or the Dock.
-fn front_pid() -> Option<libc::pid_t> {
+pub(super) fn front_pid() -> Option<libc::pid_t> {
     #[repr(C)]
     struct Psn {
         high: u32,

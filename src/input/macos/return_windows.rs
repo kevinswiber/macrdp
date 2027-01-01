@@ -423,7 +423,7 @@ pub(super) unsafe fn frame(win: *mut c_void) -> Option<(f64, f64, f64, f64)> {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn AXUIElementIsAttributeSettable(
+    pub(super) fn AXUIElementIsAttributeSettable(
         element: *mut c_void,
         attribute: *const c_void,
         settable: *mut u8,

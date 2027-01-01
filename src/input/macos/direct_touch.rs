@@ -86,6 +86,10 @@ impl RdpeiHandler for Channel {
             if !self.owns(&inner) || inner.awaiting_display() {
                 return;
             }
+            if let Some(taps) = &inner.taps {
+                taps.cancel();
+            }
+            inner.tap_down = None;
             mark_input_activity();
             inner.resync_modifiers_if_stale();
             let display = self.input.display(&mut inner);
@@ -148,7 +152,9 @@ impl RdpeiHandler for Channel {
                         inner.post_move(to.0, to.1);
                     }
                     Action::Drag(to) => inner.post_move(to.0, to.1),
-                    Action::Release => inner.button(CGMouseButton::Left, false),
+                    Action::Release => {
+                        inner.button(CGMouseButton::Left, false);
+                    }
                     Action::MissionControl => {
                         // Do not toggle twice on a burst of batched input. As
                         // with the Dock, verify the current panel after a resize.

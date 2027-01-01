@@ -69,6 +69,11 @@ fn lock_inner(inner: &std::sync::Mutex<macos::Inner>) -> std::sync::MutexGuard<'
 }
 
 impl MacInputHandler {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn track_taps(&self, taps: crate::desk_keyboard::Taps) {
+        lock_inner(&self.inner).taps = Some(taps);
+    }
+
     /// `target_display_id` identifies the macOS display we're posting
     /// events into: `None` means the current primary panel; `Some(id)`
     /// is the `CGDirectDisplayID` we should re-query bounds for on
@@ -1345,6 +1350,10 @@ pub(crate) use macos::gather_windows_onto_display;
 pub(crate) use macos::return_windows::install as install_window_return;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::selective::LocalPlacement;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::text_focus::editable_at;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use macos::text_focus::test_front_pid;
 
 /// Whether input may be posted as hardware (`kCGHIDEventTap`), which reaches
 /// the session on the Mac's screen: only while macrdp's own session is
@@ -1367,6 +1376,7 @@ mod macos {
     pub(super) mod mission_control;
     pub(super) mod return_windows;
     pub(super) mod selective;
+    pub(super) mod text_focus;
     use std::collections::HashSet;
     use std::process::Command;
     use std::time::{Duration, Instant};
@@ -1679,6 +1689,8 @@ mod macos {
     }
 
     pub struct Inner {
+        pub(super) taps: Option<crate::desk_keyboard::Taps>,
+        tap_down: Option<(u16, u16)>,
         source: CGEventSource,
         // Source for modifier FlagsChanged events. See `Inner::new`.
         source_hid: CGEventSource,
@@ -1845,6 +1857,8 @@ mod macos {
             Ok(Self {
                 source,
                 source_hid,
+                taps: None,
+                tap_down: None,
                 last_x: 0.0,
                 last_y: 0.0,
                 recent_moves: crate::cursor::moves::ClientMoves::new(),
@@ -1929,6 +1943,10 @@ mod macos {
         }
 
         pub fn keyboard(&mut self, event: KeyboardEvent) {
+            self.tap_down = None;
+            if let Some(taps) = &self.taps {
+                taps.cancel();
+            }
             mark_input_activity();
             self.resync_modifiers_if_stale();
             self.cancel_touch();
@@ -2057,6 +2075,10 @@ mod macos {
         /// then finds nothing left. Nothing from the previous connection is
         /// live, so none of it is worth keeping.
         pub fn release_all(&mut self, why: &'static str) {
+            self.tap_down = None;
+            if let Some(taps) = &self.taps {
+                taps.cancel();
+            }
             self.cancel_touch();
             self.scroll_v_accum = 0;
             self.scroll_h_accum = 0;
@@ -2803,6 +2825,19 @@ mod macos {
             letterbox: bool,
             viewport: Option<crate::adaptive_mirror::Viewport>,
         ) {
+            if let Some(taps) = &self.taps {
+                taps.cancel();
+                if !matches!(
+                    event,
+                    MouseEvent::Button {
+                        button: MouseButton::Left,
+                        pressed: false,
+                        ..
+                    }
+                ) {
+                    self.tap_down = None;
+                }
+            }
             mark_input_activity();
             self.resync_modifiers_if_stale();
             self.cancel_touch();
@@ -2836,12 +2871,13 @@ mod macos {
                         if !pressed && !held {
                             return;
                         }
-                        if let Some((x, y)) = view.local(x, y) {
+                        let local = view.local(x, y);
+                        if let Some((x, y)) = local {
                             self.post_move(f64::from(x) / 2., f64::from(y) / 2.);
                         } else if pressed {
                             return;
                         }
-                        self.mouse_button(button, pressed);
+                        self.mouse_button(button, pressed, local.map(|_| (x, y)));
                         return;
                     }
                     _ => {}
@@ -2859,7 +2895,7 @@ mod macos {
                     pressed,
                 } => {
                     self.move_to(x, y, desktop_w, desktop_h, letterbox);
-                    self.mouse_button(button, pressed);
+                    self.mouse_button(button, pressed, Some((x, y)));
                 }
                 MouseEvent::ButtonRel {
                     x,
@@ -2868,7 +2904,7 @@ mod macos {
                     pressed,
                 } => {
                     self.move_rel(x, y);
-                    self.mouse_button(button, pressed);
+                    self.mouse_button(button, pressed, None);
                 }
                 MouseEvent::VerticalScroll { value } => self.scroll(i32::from(value), 0),
                 // RDP's horizontal wheel is positive to the right; macOS's
@@ -2880,11 +2916,26 @@ mod macos {
             }
         }
 
-        fn mouse_button(&mut self, button: MouseButton, pressed: bool) {
+        fn mouse_button(&mut self, button: MouseButton, pressed: bool, point: Option<(u16, u16)>) {
             match button {
-                MouseButton::Left => self.button(CGMouseButton::Left, pressed),
-                MouseButton::Right => self.button(CGMouseButton::Right, pressed),
-                MouseButton::Middle => self.button(CGMouseButton::Center, pressed),
+                MouseButton::Left => {
+                    let down = self.tap_down.take();
+                    let held = self.left_down;
+                    let posted = self.button(CGMouseButton::Left, pressed);
+                    if let (Some(taps), Some(point), true) = (&self.taps, point, posted) {
+                        if pressed && !held {
+                            self.tap_down = Some(point);
+                        } else if !pressed && held && down == Some(point) {
+                            taps.posted(point, (self.last_x, self.last_y));
+                        }
+                    }
+                }
+                MouseButton::Right => {
+                    self.button(CGMouseButton::Right, pressed);
+                }
+                MouseButton::Middle => {
+                    self.button(CGMouseButton::Center, pressed);
+                }
                 other => match super::side_button_number(other) {
                     Some(number) => self.side_button(number, pressed),
                     None => trace!(?button, pressed, "mouse button not implemented"),
@@ -3044,7 +3095,7 @@ mod macos {
             ev.post(input_tap());
         }
 
-        fn button(&mut self, button: CGMouseButton, down: bool) {
+        fn button(&mut self, button: CGMouseButton, down: bool) -> bool {
             // A left click on the app-switcher HUD switches to the app it's on
             // (anywhere else on the panel does nothing), as in the native
             // switcher. The click is swallowed, down and up, so it never
@@ -3063,7 +3114,7 @@ mod macos {
                     select_cycle_pid(pid, true);
                 }
                 if swallow {
-                    return;
+                    return false;
                 }
             }
             let etype = match (button, down) {
@@ -3135,7 +3186,7 @@ mod macos {
                 button,
             ) else {
                 warn!("CGEvent mouse button create failed");
-                return;
+                return false;
             };
             ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_count);
             // Attach the currently-held modifier state to the click. macOS does
@@ -3170,6 +3221,7 @@ mod macos {
             if down && (activating_click || remap_on) {
                 update_focus_from_click(self.last_x, self.last_y, activating_click);
             }
+            true
         }
 
         /// A wheel event from the ainput channel (FreeRDP). Its values are

@@ -224,6 +224,9 @@ pub struct PendingResize {
 
 struct PendingResizeInner {
     epoch: Instant,
+    // A change invalidates any outstanding tap, even after the request
+    // has been consumed or when the raster size stays the same.
+    generation: AtomicU64,
     /// Packed size of the most recently requested resize. Meaningless while
     /// `last_update_ms == 0`.
     size: AtomicU32,
@@ -242,6 +245,7 @@ impl PendingResize {
         Self {
             inner: Arc::new(PendingResizeInner {
                 epoch: Instant::now(),
+                generation: AtomicU64::new(0),
                 size: AtomicU32::new(0),
                 last_update_ms: AtomicU64::new(0),
                 layout_queued: std::sync::Mutex::new(None),
@@ -264,6 +268,13 @@ impl PendingResize {
         self.inner
             .last_update_ms
             .store(self.now_ms().max(1), Ordering::Relaxed);
+        self.inner.generation.fetch_add(1, Ordering::Release);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn settled_generation(&self) -> Option<u64> {
+        let generation = self.inner.generation.load(Ordering::Acquire);
+        (!self.has_pending()).then_some(generation)
     }
 
     /// Like [`request`](Self::request), with the session layout that goes
@@ -598,6 +609,11 @@ impl RdpServerDisplayUpdates for CountedUpdates {
 pub struct SuppressedFlag(Arc<std::sync::Mutex<Arc<AtomicBool>>>);
 
 impl SuppressedFlag {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn snapshot(&self) -> Arc<AtomicBool> {
+        self.0.lock().unwrap().clone()
+    }
+
     /// Makes `flag` the current connection's flag.
     pub fn set(&self, flag: Arc<AtomicBool>) {
         *self.0.lock().unwrap() = flag;

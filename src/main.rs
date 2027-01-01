@@ -29,6 +29,8 @@ mod conn_hooks;
 #[cfg(test)]
 mod conn_test;
 mod cursor;
+#[cfg(target_os = "macos")]
+mod desk_keyboard;
 mod display_awake;
 #[cfg(target_os = "macos")]
 mod file_promise;
@@ -5011,6 +5013,12 @@ async fn async_main() -> Result<()> {
         #[cfg(target_os = "macos")]
         gfx.as_ref(),
     );
+    #[cfg(target_os = "macos")]
+    let keyboard = desk_keyboard::Factory::from_env(
+        &input_handler,
+        display_suppressed.clone(),
+        display.pending_resize.clone(),
+    );
     if args.pixel_scroll || rdpei_factory.is_some() || args.ctrl_up_mission_control {
         info!(
             pixel_scroll = args.pixel_scroll,
@@ -5261,7 +5269,15 @@ async fn async_main() -> Result<()> {
     if let Some(factory) = remote_audio {
         builder = builder.with_static_channel_factory(Box::new(factory));
     }
+    #[cfg(target_os = "macos")]
+    if let Some(factory) = &keyboard {
+        builder = builder.with_static_channel_factory(Box::new(factory.clone()));
+    }
     let mut server = builder.build();
+    #[cfg(target_os = "macos")]
+    if let Some(factory) = keyboard {
+        factory.connect(server.event_sender().clone());
+    }
     if let Some(deferred) = &deferred_setup {
         let _ = deferred
             .disconnect
