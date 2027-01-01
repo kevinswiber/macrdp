@@ -11,7 +11,7 @@ use ironrdp_acceptor::Acceptor;
 use ironrdp_pdu::{gcc::ChannelName, PduResult};
 use ironrdp_server::{ServerEvent, StaticChannelFactory};
 use ironrdp_svc::{SvcMessage, SvcProcessor, SvcServerProcessor};
-use tokio::sync::{mpsc::UnboundedSender, oneshot, Semaphore};
+use tokio::sync::{mpsc::UnboundedSender, oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     capture::{PendingResize, SuppressedFlag},
@@ -19,7 +19,11 @@ use crate::{
 };
 
 const NAME: ChannelName = ChannelName::from_static(b"deskkey\0");
-const MAX_AGE: Duration = Duration::from_millis(400);
+// Start close to the click. Only an observed transition on the same
+// web page may keep searching after this point.
+const MAX_AGE: Duration = Duration::from_millis(120);
+// Leave time for the reply on the client's 600 ms timer.
+const REPLY_LIMIT: Duration = Duration::from_millis(500);
 const SETTLE: Duration = Duration::from_millis(50);
 
 struct Tap {
@@ -105,6 +109,7 @@ impl StaticChannelFactory for Factory {
     fn attach(&self, acceptor: &mut Acceptor) {
         acceptor.attach_static_channel(DeskKey {
             factory: self.clone(),
+            waiting: None,
             live: Arc::new(()),
             joined: Instant::now(),
         });
@@ -113,8 +118,17 @@ impl StaticChannelFactory for Factory {
 
 struct DeskKey {
     factory: Factory,
+    waiting: Option<tokio::task::AbortHandle>,
     live: Arc<()>,
     joined: Instant,
+}
+
+impl Drop for DeskKey {
+    fn drop(&mut self) {
+        if let Some(queued) = self.waiting.take() {
+            queued.abort();
+        }
+    }
 }
 
 impl std::fmt::Debug for DeskKey {
@@ -126,7 +140,33 @@ impl std::fmt::Debug for DeskKey {
 fn fresh(live: &Weak<()>, current: &AtomicU64, generation: u64, at: Instant) -> bool {
     live.strong_count() != 0
         && current.load(Ordering::Relaxed) == generation
-        && at.elapsed() < MAX_AGE
+        && at.elapsed() < REPLY_LIMIT
+}
+
+// Only the latest tap may wait for a busy worker. A tap on a web button
+// can still be settling when the user goes straight to a text field.
+fn schedule(
+    waiting: &mut Option<tokio::task::AbortHandle>,
+    available: Arc<Semaphore>,
+    work: impl FnOnce(OwnedSemaphorePermit) + Send + 'static,
+) {
+    if let Some(queued) = waiting.take() {
+        queued.abort();
+    }
+    if let Ok(permit) = available.clone().try_acquire_owned() {
+        work(permit);
+    } else {
+        *waiting = Some(
+            tokio::spawn(async move {
+                if let Ok(Ok(permit)) =
+                    tokio::time::timeout(MAX_AGE, available.acquire_owned()).await
+                {
+                    work(permit);
+                }
+            })
+            .abort_handle(),
+        );
+    }
 }
 
 ironrdp_core::impl_as_any!(DeskKey);
@@ -147,9 +187,6 @@ impl SvcProcessor for DeskKey {
         let Some(events) = f.events.get().cloned() else {
             return Ok(vec![]);
         };
-        let Ok(permit) = f.available.clone().try_acquire_owned() else {
-            return Ok(vec![]);
-        };
         let live = Arc::downgrade(&self.live);
         let suppressed = f.suppressed.snapshot();
         let resize = f.taps.resize.clone();
@@ -161,32 +198,40 @@ impl SvcProcessor for DeskKey {
         };
         // A busy AX server costs at most one blocking worker. Never wait for it
         // on the input or graphics path, and never queue a backlog of lookups.
-        tokio::task::spawn_blocking(move || {
-            std::thread::sleep(SETTLE.saturating_sub(at.elapsed()));
-            if !is_current()
-                || !crate::input::editable_at(tap.point.0, tap.point.1)
-                || !is_current()
-            {
+        schedule(&mut self.waiting, f.available.clone(), move |permit| {
+            if !is_current() || at.elapsed() >= MAX_AGE {
                 return;
             }
-            let mut reply = vec![1];
-            reply.extend_from_slice(&token.to_le_bytes());
-            let (completion, done) = oneshot::channel();
-            if events
-                .send(ServerEvent::StaticChannelWithCompletion {
-                    name: NAME,
-                    payload: reply,
-                    completion,
-                    permit,
-                    is_current: Box::new(is_current),
-                })
-                .is_ok()
-            {
-                // Dropping the receiver cancels a queued write.
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(MAX_AGE, done).await;
-                });
-            }
+            tokio::task::spawn_blocking(move || {
+                std::thread::sleep(SETTLE.saturating_sub(at.elapsed()));
+                if at.elapsed() >= MAX_AGE
+                    || !is_current()
+                    || !crate::input::editable_at(tap.point.0, tap.point.1, at, &is_current)
+                    || !is_current()
+                {
+                    return;
+                }
+                let mut reply = vec![1];
+                reply.extend_from_slice(&token.to_le_bytes());
+                let (completion, done) = oneshot::channel();
+                if events
+                    .send(ServerEvent::StaticChannelWithCompletion {
+                        name: NAME,
+                        payload: reply,
+                        completion,
+                        permit,
+                        is_current: Box::new(is_current),
+                    })
+                    .is_ok()
+                {
+                    // Dropping the receiver cancels a queued write.
+                    tokio::spawn(async move {
+                        let _ =
+                            tokio::time::timeout(REPLY_LIMIT.saturating_sub(at.elapsed()), done)
+                                .await;
+                    });
+                }
+            });
         });
         Ok(vec![])
     }
@@ -196,6 +241,63 @@ impl SvcProcessor for DeskKey {
 mod tests {
     use super::*;
     const QUERY: [u8; 9] = [1, 0x12, 0, 0xab, 0xff, 3, 1, 4, 2];
+
+    fn test_channel(events: UnboundedSender<ServerEvent>) -> DeskKey {
+        DeskKey {
+            waiting: None,
+            live: Arc::new(()),
+            joined: Instant::now(),
+            factory: Factory {
+                events: Arc::new(OnceLock::from(events)),
+                taps: Taps::default(),
+                available: Arc::new(Semaphore::new(1)),
+                suppressed: SuppressedFlag::default(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_aborts_a_lookup_even_before_the_worker_is_free() {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut channel = test_channel(events);
+        let busy = channel
+            .factory
+            .available
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        channel.factory.taps.posted((259, 516), (5., 4.));
+        assert!(channel.process(&QUERY).unwrap().is_empty());
+        let queued = channel.waiting.clone().unwrap();
+        tokio::task::yield_now().await;
+        assert!(!queued.is_finished());
+        drop(channel);
+        tokio::task::yield_now().await;
+        assert!(queued.is_finished());
+        assert!(received.recv().await.is_none());
+        drop(busy);
+    }
+
+    #[tokio::test]
+    async fn newer_tap_replaces_the_only_waiter_while_a_lookup_is_busy() {
+        let mut waiting = None;
+        let available = Arc::new(Semaphore::new(1));
+        let busy = available.clone().try_acquire_owned().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for n in 0..4 {
+            let tx = tx.clone();
+            schedule(&mut waiting, available.clone(), move |_permit| {
+                tx.send(n).unwrap();
+            });
+            tokio::task::yield_now().await;
+        }
+        drop(tx);
+        assert!(rx.try_recv().is_err());
+        drop(busy);
+        assert_eq!(rx.recv().await, Some(3));
+        assert!(rx.recv().await.is_none());
+        assert_eq!(available.available_permits(), 1);
+    }
 
     #[test]
     fn resizing_invalidates_points_even_after_a_same_size_request_settles() {
@@ -222,20 +324,11 @@ mod tests {
         assert!(crate::input::accessibility_access(false));
         assert_eq!(crate::input::test_front_pid(), Some(pid));
         let (events, mut out) = tokio::sync::mpsc::unbounded_channel();
-        let mut channel = DeskKey {
-            live: Arc::new(()),
-            joined: Instant::now(),
-            factory: Factory {
-                events: Arc::new(OnceLock::from(events)),
-                taps: Taps::default(),
-                available: Arc::new(Semaphore::new(1)),
-                suppressed: SuppressedFlag::default(),
-            },
-        };
+        let mut channel = test_channel(events);
         channel.factory.taps.posted((259, 516), (x, y));
         assert!(channel.process(&QUERY).unwrap().is_empty());
         // Await either the queued response or the worker releasing its permit.
-        let received = tokio::time::timeout(MAX_AGE, async {
+        let received = tokio::time::timeout(REPLY_LIMIT, async {
             tokio::select! {
                 value = out.recv() => value,
                 _ = channel.factory.available.acquire() => None,
@@ -307,7 +400,7 @@ mod tests {
         let weak = Arc::downgrade(&live);
         assert!(fresh(&weak, &current, 2, now));
         assert!(!fresh(&weak, &current, 1, now));
-        assert!(!fresh(&weak, &current, 2, now - MAX_AGE));
+        assert!(!fresh(&weak, &current, 2, now - REPLY_LIMIT));
         drop(live);
         assert!(!fresh(&weak, &current, 2, now));
     }
