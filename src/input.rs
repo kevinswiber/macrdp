@@ -2,7 +2,8 @@
 //!
 //! `ironrdp_server` hands us scancodes (PS/2 Set 1) and absolute mouse coords
 //! in desktop-pixel space. We translate to macOS virtual keycodes and post via
-//! `CGEventPost(kCGHIDEventTap)`. Non-macOS targets get a logging stub.
+//! the HID tap only for a confirmed console session and the session tap
+//! otherwise. Non-macOS targets get a logging stub.
 
 use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
 #[cfg(not(target_os = "macos"))]
@@ -520,6 +521,18 @@ pub fn set_reverse_scroll(on: bool) {
 /// are fractional on a HiDPI or scaled session, and this way the deltas of a
 /// slow drag still add up to the distance moved.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// macOS's button number for a mouse's side button: the client's back (X1)
+/// and forward (X2) buttons are macOS buttons 3 and 4, which browsers and
+/// Finder take as back and forward. `None` for the other buttons.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn side_button_number(button: MouseButton) -> Option<i64> {
+    match button {
+        MouseButton::X1 => Some(3),
+        MouseButton::X2 => Some(4),
+        _ => None,
+    }
+}
+
 fn move_delta(from: (f64, f64), to: (f64, f64)) -> (i64, i64) {
     let step = |a: f64, b: f64| b.round() as i64 - a.round() as i64;
     (step(from.0, to.0), step(from.1, to.1))
@@ -604,12 +617,26 @@ fn ainput_wheel_units(rest: i32, value: i32) -> (i32, i32) {
 }
 
 #[cfg(test)]
+mod input_tap_tests {
+    use super::posts_as_hardware;
+
+    /// GHSA-fqq4-j52r-g448: hardware posting only from the session on the
+    /// Mac's screen; another session, or not knowing, posts to macrdp's own.
+    #[test]
+    fn input_goes_out_as_hardware_only_from_the_session_on_the_screen() {
+        assert!(posts_as_hardware(Some(true)));
+        assert!(!posts_as_hardware(Some(false)));
+        assert!(!posts_as_hardware(None));
+    }
+}
+
+#[cfg(test)]
 mod coord_tests {
     use super::{
         ainput_wheel_units, is_remappable_shortcut, layout_route, map_client_to_display,
         map_display_to_client, move_delta, move_origin, remove_switcher_selection, resync_plan,
-        scroll_lines, should_alt_q_quit, should_remap_click, switcher_click_step, wheel_delta,
-        HeldKeys, LayoutRoute, ResyncPlan, ResyncTrigger,
+        scroll_lines, should_alt_q_quit, should_remap_click, side_button_number,
+        switcher_click_step, wheel_delta, HeldKeys, LayoutRoute, ResyncPlan, ResyncTrigger,
     };
 
     #[test]
@@ -636,6 +663,16 @@ mod coord_tests {
             super::map_onto_monitor((100, 50), (0, 0, 1920, 1080), (0.0, 0.0, 960.0, 540.0)),
             (50.0, 25.0)
         );
+    }
+
+    #[test]
+    fn side_buttons_are_macos_buttons_3_and_4() {
+        use ironrdp_server::MouseButton;
+        assert_eq!(side_button_number(MouseButton::X1), Some(3));
+        assert_eq!(side_button_number(MouseButton::X2), Some(4));
+        assert_eq!(side_button_number(MouseButton::Left), None);
+        assert_eq!(side_button_number(MouseButton::Right), None);
+        assert_eq!(side_button_number(MouseButton::Middle), None);
     }
 
     #[test]
@@ -1309,8 +1346,22 @@ pub(crate) use macos::return_windows::install as install_window_return;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::selective::LocalPlacement;
 
+/// Whether input may be posted as hardware (`kCGHIDEventTap`), which reaches
+/// the session on the Mac's screen: only while macrdp's own session is
+/// confirmed to be that one. Pure, unit-tested; see `macos::input_tap`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn posts_as_hardware(session_on_console: Option<bool>) -> bool {
+    session_on_console == Some(true)
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
+    // Launch Services and AX actions cannot be routed through a session
+    // event tap. Skip these gestures while another account owns the screen.
+    fn on_console() -> bool {
+        super::posts_as_hardware(crate::virtual_display::session_on_console())
+    }
+
     pub(super) mod direct_touch;
     mod focused_window;
     pub(super) mod mission_control;
@@ -1323,7 +1374,8 @@ mod macos {
     use super::is_remappable_shortcut;
     use super::keystate::{FocusIn, KeypadKeys, NumLock, SCANCODE_NUM_LOCK};
     use super::scancodes::{
-        is_numeric_pad_vk, keypad_navigation_vk, scancode_to_cgkeycode, to_iso_key_order,
+        is_function_key_vk, is_numeric_pad_vk, keypad_navigation_vk, scancode_to_cgkeycode,
+        to_iso_key_order,
     };
     use super::unicode_keys::{UnicodeAction, UnicodeKeys};
 
@@ -1333,12 +1385,60 @@ mod macos {
         CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
         ScrollEventUnit,
     };
+
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use core_graphics::geometry::CGPoint;
     use ironrdp_pdu::input::fast_path::SynchronizeFlags;
     use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent};
     use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
     use tracing::{debug, trace, warn};
+
+    /// The flags a Mac keyboard puts on `vk` whatever modifiers are held:
+    /// numeric pad on the keypad and the arrows, Fn on the F-keys and the
+    /// navigation keys. Some apps (Finder's arrow navigation, games) key off
+    /// them, and an app matching "no modifiers" by the exact flags hardware
+    /// sends doesn't recognise a key without them.
+    fn hardware_key_flags(vk: u16) -> CGEventFlags {
+        let mut flags = CGEventFlags::empty();
+        if is_numeric_pad_vk(vk) {
+            flags |= CGEventFlags::CGEventFlagNumericPad;
+        }
+        if is_function_key_vk(vk) {
+            flags |= CGEventFlags::CGEventFlagSecondaryFn;
+        }
+        flags
+    }
+
+    /// Where to post input so it reaches macrdp's own login session. The
+    /// hardware tap (where a real keyboard's events enter) feeds the session
+    /// on the Mac's screen, which with fast user switching can be another
+    /// account's: that account would get the client's clicks and keys
+    /// (GHSA-fqq4-j52r-g448). So the hardware tap is used only while
+    /// macrdp's session is confirmed on the screen, asked for every event
+    /// (a remembered answer could send a key to the next account), and the
+    /// session tap otherwise, unknown included.
+    fn input_tap() -> CGEventTapLocation {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static BEHIND: AtomicBool = AtomicBool::new(false);
+        let hardware = on_console();
+        if BEHIND.swap(!hardware, Ordering::Relaxed) == hardware {
+            if hardware {
+                tracing::info!(
+                    "this session is on the Mac's screen again: posting input as hardware"
+                );
+            } else {
+                tracing::info!(
+                    "this session isn't the one on the Mac's screen (fast user switching): \
+                     posting input to it only"
+                );
+            }
+        }
+        if hardware {
+            CGEventTapLocation::HID
+        } else {
+            CGEventTapLocation::Session
+        }
+    }
 
     // kVK_* constants we match on for symbolic-hotkey interception.
     const VK_TAB: u16 = 0x30;
@@ -1591,6 +1691,10 @@ mod macos {
         left_down: bool,
         right_down: bool,
         middle_down: bool,
+        /// The side buttons held (macOS buttons 3 and 4), so a connection
+        /// that ends with one down releases it like the other buttons.
+        back_down: bool,
+        forward_down: bool,
         mods: ModifierState,
         // `None` → use CGDisplay::main() bounds; `Some(id)` → look up
         // that specific display. Re-queried (through a short TTL cache —
@@ -1747,6 +1851,8 @@ mod macos {
                 left_down: false,
                 right_down: false,
                 middle_down: false,
+                back_down: false,
+                forward_down: false,
                 mods: ModifierState::default(),
                 target_display_id,
                 active_monitors: std::sync::Arc::default(),
@@ -1956,7 +2062,13 @@ mod macos {
             self.scroll_h_accum = 0;
             self.ainput_v_rest = 0;
             self.ainput_h_rest = 0;
-            let buttons = [self.left_down, self.right_down, self.middle_down];
+            let buttons = [
+                self.left_down,
+                self.right_down,
+                self.middle_down,
+                self.back_down,
+                self.forward_down,
+            ];
             let mods = self.mods.cg_flags().bits();
             let had_mods = self.mods.any_held();
             let (keys, remapped) = self.apply_resync(super::ResyncTrigger::ConnectionEdge);
@@ -2004,6 +2116,15 @@ mod macos {
             if rel_middle {
                 self.button(CGMouseButton::Center, false);
             }
+            // The side buttons, by the same rule: only on a connection edge.
+            if trigger == super::ResyncTrigger::ConnectionEdge {
+                if self.back_down {
+                    self.side_button(3, false);
+                }
+                if self.forward_down {
+                    self.side_button(4, false);
+                }
+            }
 
             // Keys whose key-up never came, posted with the modifier flags
             // still set. A remapped Ctrl->Cmd key went down as Cmd+key, so
@@ -2017,12 +2138,9 @@ mod macos {
                         warn!(vk, "CGEvent::new_keyboard_event failed (release)");
                         continue;
                     };
-                    let mut f = flags;
-                    if is_numeric_pad_vk(vk) {
-                        f |= CGEventFlags::CGEventFlagNumericPad;
-                    }
+                    let f = flags | hardware_key_flags(vk);
                     ev.set_flags(f);
-                    ev.post(CGEventTapLocation::HID);
+                    ev.post(input_tap());
                 }
                 released.1 = self.remapped_keys.drain().collect();
                 released.1.sort_unstable();
@@ -2306,7 +2424,7 @@ mod macos {
                                     CGEvent::new_keyboard_event(self.source.clone(), 0, down)
                                 {
                                     ev.set_string_from_utf16_unchecked(&utf16);
-                                    ev.post(CGEventTapLocation::HID);
+                                    ev.post(input_tap());
                                 }
                             }
                         }
@@ -2324,15 +2442,9 @@ mod macos {
                 warn!(vk, down, "CGEvent::new_keyboard_event failed");
                 return;
             };
-            let mut flags = self.mods.cg_flags();
-            // macOS adds CGEventFlagNumericPad on events from the numeric
-            // keypad. Some apps (Finder for arrow navigation, games) key off
-            // it. The keypad vk range is in the `scancodes` module.
-            if is_numeric_pad_vk(vk) {
-                flags |= CGEventFlags::CGEventFlagNumericPad;
-            }
+            let flags = self.mods.cg_flags() | hardware_key_flags(vk);
             ev.set_flags(flags);
-            ev.post(CGEventTapLocation::HID);
+            ev.post(input_tap());
             self.held_keys.note(vk, down);
         }
 
@@ -2352,7 +2464,7 @@ mod macos {
             };
             ev.set_flags(self.mods.cg_flags());
             ev.set_type(CGEventType::FlagsChanged);
-            ev.post(CGEventTapLocation::HID);
+            ev.post(input_tap());
         }
 
         /// Swap Control→Command in both the public CGEventFlag bits and the
@@ -2418,14 +2530,14 @@ mod macos {
                 {
                     ev.set_flags(swapped);
                     ev.set_type(CGEventType::FlagsChanged);
-                    ev.post(CGEventTapLocation::HID);
+                    ev.post(input_tap());
                 } else {
                     warn!("CGEvent::new_keyboard_event failed (ctrl→cmd flags)");
                 }
             }
             if let Ok(ev) = CGEvent::new_keyboard_event(self.source.clone(), vk, down) {
                 ev.set_flags(swapped);
-                ev.post(CGEventTapLocation::HID);
+                ev.post(input_tap());
             } else {
                 warn!(vk, "CGEvent::new_keyboard_event failed (ctrl→cmd key)");
             }
@@ -2452,14 +2564,14 @@ mod macos {
             if let Ok(ev) = CGEvent::new_keyboard_event(self.source_hid.clone(), VK_LCMD, true) {
                 ev.set_flags(swapped);
                 ev.set_type(CGEventType::FlagsChanged);
-                ev.post(CGEventTapLocation::HID);
+                ev.post(input_tap());
             } else {
                 warn!("CGEvent::new_keyboard_event failed (alt→cmd flags)");
             }
             for down in [true, false] {
                 if let Ok(ev) = CGEvent::new_keyboard_event(self.source.clone(), vk, down) {
                     ev.set_flags(swapped);
-                    ev.post(CGEventTapLocation::HID);
+                    ev.post(input_tap());
                 } else {
                     warn!(vk, down, "CGEvent::new_keyboard_event failed (alt→cmd key)");
                 }
@@ -2680,7 +2792,7 @@ mod macos {
                 return;
             };
             ev.set_string_from_utf16_unchecked(&text);
-            ev.post(CGEventTapLocation::HID);
+            ev.post(input_tap());
         }
 
         pub fn mouse(
@@ -2717,6 +2829,8 @@ mod macos {
                             MouseButton::Left => self.left_down,
                             MouseButton::Right => self.right_down,
                             MouseButton::Middle => self.middle_down,
+                            MouseButton::X1 => self.back_down,
+                            MouseButton::X2 => self.forward_down,
                             _ => false,
                         };
                         if !pressed && !held {
@@ -2771,7 +2885,10 @@ mod macos {
                 MouseButton::Left => self.button(CGMouseButton::Left, pressed),
                 MouseButton::Right => self.button(CGMouseButton::Right, pressed),
                 MouseButton::Middle => self.button(CGMouseButton::Center, pressed),
-                _ => trace!(?button, pressed, "extra mouse buttons not implemented"),
+                other => match super::side_button_number(other) {
+                    Some(number) => self.side_button(number, pressed),
+                    None => trace!(?button, pressed, "mouse button not implemented"),
+                },
             }
         }
 
@@ -2883,7 +3000,7 @@ mod macos {
             // set — and so this path, which fires hundreds of times a second,
             // never evaluates the frontmost-app check itself.
             ev.set_flags(self.mouse_flags(self.left_down && self.left_click_remapped));
-            ev.post(CGEventTapLocation::HID);
+            ev.post(input_tap());
 
             // Hovering an icon on the app-switcher HUD selects it, as in the
             // native switcher. `hit_test` is one atomic load while no switcher
@@ -2895,6 +3012,36 @@ mod macos {
                     select_cycle_pid(pid, false);
                 }
             }
+        }
+
+        /// A side button (back = 3, forward = 4) as an other-mouse event with
+        /// that button number. Kept apart from `button()`: no click counting,
+        /// Ctrl->Cmd remap or focus tracking, which only matter for the main
+        /// buttons.
+        fn side_button(&mut self, number: i64, down: bool) {
+            match number {
+                3 => self.back_down = down,
+                4 => self.forward_down = down,
+                _ => return,
+            }
+            let etype = if down {
+                CGEventType::OtherMouseDown
+            } else {
+                CGEventType::OtherMouseUp
+            };
+            let Ok(ev) = CGEvent::new_mouse_event(
+                self.source.clone(),
+                etype,
+                CGPoint::new(self.last_x, self.last_y),
+                CGMouseButton::Center,
+            ) else {
+                warn!("CGEvent side mouse button create failed");
+                return;
+            };
+            ev.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, number);
+            ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, 1);
+            ev.set_flags(self.mouse_flags(false));
+            ev.post(input_tap());
         }
 
         fn button(&mut self, button: CGMouseButton, down: bool) {
@@ -3002,7 +3149,7 @@ mod macos {
             // Windows-style Ctrl+click opens a link in a new tab (Cmd+click)
             // rather than firing a secondary/context click.
             ev.set_flags(self.mouse_flags(remapped));
-            ev.post(CGEventTapLocation::HID);
+            ev.post(input_tap());
 
             // On a button-down, record which app's window is under the cursor so
             // the Ctrl→Cmd suppression knows the real focus target — the only way
@@ -3085,7 +3232,7 @@ mod macos {
             // accessibility gesture — silently rewriting it to Cmd+scroll would
             // hijack a system binding.
             ev.set_flags(self.mods.cg_flags());
-            ev.post(CGEventTapLocation::HID);
+            ev.post(input_tap());
         }
     }
 
@@ -5861,9 +6008,9 @@ mod macos {
                     m.set_flags(CGEventFlags::empty());
                     d.set_flags(CGEventFlags::empty());
                     u.set_flags(CGEventFlags::empty());
-                    m.post(CGEventTapLocation::HID);
-                    d.post(CGEventTapLocation::HID);
-                    u.post(CGEventTapLocation::HID);
+                    m.post(input_tap());
+                    d.post(input_tap());
+                    u.post(input_tap());
                     debug!("ax_press_spotlight: mouse move+click posted");
                     true
                 }

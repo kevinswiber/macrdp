@@ -20,8 +20,9 @@ Input and cursor are resolution-correct at any setting — clicks land precisely
 
 By default macrdp serves exactly the resolution the connecting client requests (e.g. mstsc full-screen on a 1920×1080 monitor gets a 1920×1080 session). When that resolution's aspect ratio differs from the Mac's panel (e.g. a 16:9 client against a 16:10 MacBook), macrdp **preserves the Mac's aspect ratio and adds black bars** (letterbox top/bottom or pillarbox left/right) so the picture isn't distorted, and maps mouse input into the centered picture so clicks stay accurate. Verified: a 1512×982 Mac served to a 1920×1080 client produces a centered 1663×1080 image with 128 px bars each side.
 
-Pass `--stretch` to fill the frame even when the aspect ratios differ. An explicit
-`--width` and `--height` also stretch the image. On scaled captures ScreenCaptureKit
+Pass **`--stretch`** to fill the frame without black bars. If the aspect ratios
+differ, this distorts the image. Explicit `--width` and `--height` already
+stretch the image. On scaled captures ScreenCaptureKit
 reports changes in the source display's coordinates. For single-screen legacy
 bitmaps, macrdp compares output pixels and sends the changed regions. On mstsc
 with H.264, scaling can increase the delay before the last frame appears.
@@ -100,7 +101,7 @@ Record any stalls or redraws that require another input event.
 
 Use a release build with `--no-h264` (`ENABLE_H264=0`). This disables both
 EGFX codecs. Confirm `video codec: legacy bitmap path` in the log.
-Repeat each run with a real client on a bandwidth-limited link.
+Connect with mstsc or FreeRDP and repeat each run on a bandwidth-limited link.
 
 | Capture | Additional server flags |
 |---|---|
@@ -108,12 +109,12 @@ Repeat each run with a real client on a bandwidth-limited link.
 | Scaled mirror | `--width 1200 --height 590` (choose a size different from the Mac's logical and backing sizes) |
 | Virtual display with a split first paint | `--virtual-display --no-client-resolution --width 1920 --height 1080` |
 
-Check the entire first paint, including the bottom strip. Scroll a page of
+Check the entire first paint, including the bottom strip. Quickly scroll a page of
 numbered lines, stop, type one final character and let the desktop go idle.
 Check whether the character and the last visible lines match the source
 without moving the pointer or forcing a refresh. Repeat the scaled case in
-Windows App at 1200 × 590 and 1×. Record the client version, actual session
-size and any areas that only catch up after another repaint.
+Windows App on iOS at 1200 × 590 and 1×. Record the client version, actual
+session size and any areas that only catch up after another repaint.
 
 For a repeatable final change, use [wakewon's last-stroke page](https://github.com/wakewon/macrdp/blob/961c448/verification/live/last-stroke.html).
 A thin white stroke should appear about a second after scrolling stops,

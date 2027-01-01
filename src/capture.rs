@@ -438,6 +438,8 @@ pub struct SessionTracker {
     /// Read leases span overlay work, including pending disconnect locks.
     pub overlay_work: Arc<tokio::sync::RwLock<()>>,
     pub count: Arc<AtomicUsize>,
+    /// Connections whose capture is being set up, not in `count` yet.
+    starting: Arc<AtomicUsize>,
     /// Notified whenever `count` changes. `tokio::sync::Notify` is
     /// edge-triggered; we wake one waiter per state transition, which
     /// is what the watchdog needs.
@@ -451,6 +453,15 @@ pub struct SessionTracker {
 /// How long a reactivation hold lasts if no new display stream takes it over
 /// (the client left during the reactivation).
 const REACTIVATION_HOLD_MAX: Duration = Duration::from_secs(15);
+
+/// Marks a connection's capture as being set up until dropped.
+struct Starting(Arc<AtomicUsize>);
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 impl SessionTracker {
     pub fn new(session_scoped: bool) -> Self {
@@ -468,7 +479,22 @@ impl SessionTracker {
             .clone()
             .try_write_owned()
             .ok()
-            .filter(|_| self.count.load(Ordering::SeqCst) == 0)
+            .filter(|_| !self.in_use())
+    }
+
+    /// Take before touching the virtual display for a connection, and hold
+    /// until it is counted.
+    fn starting(&self) -> Starting {
+        self.starting.fetch_add(1, Ordering::SeqCst);
+        Starting(Arc::clone(&self.starting))
+    }
+
+    /// Whether a client is connected or its capture is being set up. Idle-time
+    /// display changes check this, holding the virtual display's lock: setup
+    /// takes seconds after a re-mode, and `count` is still 0 then.
+    pub fn in_use(&self) -> bool {
+        // This order: a connection is counted before it stops starting.
+        self.starting.load(Ordering::SeqCst) > 0 || self.count.load(Ordering::SeqCst) > 0
     }
 
     /// Keeps the session counted across a reactivation macrdp triggered: the
@@ -644,8 +670,8 @@ pub struct CaptureDisplay {
     /// A headless mode (--detach-primary / --capture-primary /
     /// --shield-primary) is on: the virtual display is the only visible one,
     /// so it is re-anchored as main and windows are gathered after a re-mode.
-    /// Not implied by `session_tracker`, which plain --virtual-display also
-    /// has with --restore-windows-on-disconnect.
+    /// Not implied by `session_tracker`, which every --virtual-display
+    /// session has.
     pub headless: bool,
     /// EGFX/H.264 frame sink (macOS-only, off with `--no-h264`). When
     /// `Some`, every captured SCK frame is submitted to the H.264 encoder; once
@@ -1469,14 +1495,25 @@ impl CaptureDisplay {
     /// was still there (seen live 2026-11-24).
     fn resolve_virtual_display(&mut self, vd: &mut crate::virtual_display::VirtualDisplay) {
         let before = vd.display_id();
-        match vd.ensure_live() {
-            Ok(false) => {}
-            Ok(true) => {
+        let resolved = vd.ensure_live().map(|moved| {
+            if moved {
                 tracing::info!(
                     old = before,
                     new = vd.display_id(),
                     "virtual display id changed; capturing the new one"
                 );
+            }
+            // A mirrored vd is online but invisible to ScreenCaptureKit.
+            if let Err(e) = vd.unmirror() {
+                tracing::warn!(error = ?e, "un-mirroring the virtual display failed");
+            }
+            // Also true when mirror_watch un-mirrored it since the last look.
+            let unmirrored = vd.take_unmirrored();
+            moved || unmirrored
+        });
+        match resolved {
+            Ok(false) => {}
+            Ok(true) => {
                 self.screen_size_pts = vd.size_pts();
                 // A re-registered display lands where WindowServer puts it; keep it main.
                 #[cfg(target_os = "macos")]
@@ -1543,7 +1580,7 @@ impl CaptureDisplay {
         let Some(vd) = self.virtual_display.clone() else {
             return;
         };
-        let mut vd = vd.lock().expect("virtual display mutex poisoned");
+        let mut vd = vd.lock().unwrap_or_else(|e| e.into_inner());
         match crate::main_display::arrange_as_main(&[(vd.display_id(), 0, 0)]) {
             Ok(true) => {
                 vd.refresh_bounds();
@@ -1570,7 +1607,7 @@ impl CaptureDisplay {
             extras.release_all();
             return;
         };
-        let mut vd = vd.lock().expect("virtual display mutex poisoned");
+        let mut vd = vd.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = extras.sync(layout, &mut vd) {
             tracing::warn!(error = ?e, "multi-monitor: setting up the extra displays failed");
         }
@@ -1585,7 +1622,7 @@ impl CaptureDisplay {
         let Some(vd) = self.virtual_display.clone() else {
             return (width, height);
         };
-        let mut vd = vd.lock().expect("virtual display mutex poisoned");
+        let mut vd = vd.lock().unwrap_or_else(|e| e.into_inner());
         self.resolve_virtual_display(&mut vd);
         let ui_scale = session_ui_scale(mode.is_some(), self.vd_hidpi.ui_scale());
         let (mode_w, mode_h) = mode.unwrap_or((width, height));
@@ -1819,10 +1856,7 @@ impl CaptureDisplay {
         ) else {
             return Ok(None);
         };
-        let main = vd
-            .lock()
-            .expect("virtual display mutex poisoned")
-            .display_id();
+        let main = vd.lock().unwrap_or_else(|e| e.into_inner()).display_id();
         let extra_ids = extras.lock().unwrap_or_else(|e| e.into_inner()).ids();
         // Not every monitor got a display (creating one failed; see the
         // warning from sync_extra_displays). Serving the main display alone
@@ -1868,6 +1902,7 @@ impl CaptureDisplay {
     /// The slow part of `updates()`: wake the displays, bring the virtual
     /// display(s) to the session's layout, start capture.
     async fn setup_updates(&mut self) -> Result<Box<dyn RdpServerDisplayUpdates + Send>> {
+        let _starting = self.session_tracker.as_ref().map(SessionTracker::starting);
         // Reconnecting clients must not repeatedly request permission via SCK
         // (or disturb the local layout for a session we cannot capture).
         #[cfg(target_os = "macos")]
@@ -3573,7 +3608,9 @@ pub(crate) mod macos {
             // client), so without intervention the local cursor is stranded and
             // invisible after disconnect. Warp it back to the center of the
             // primary physical display so the Mac stays usable. Best-effort.
-            if self.warp_cursor_home {
+            // A user switch can precede teardown. Never move another
+            // account's cursor or assume an unknown session is ours.
+            if self.warp_cursor_home && crate::virtual_display::session_on_console() == Some(true) {
                 use core_graphics::display::CGDisplay;
                 use core_graphics::geometry::CGPoint;
                 let b = CGDisplay::main().bounds();
@@ -4307,6 +4344,29 @@ mod tests {
         // The hold is used up: a real disconnect reaches zero.
         t.leave();
         assert_eq!(t.count.load(Ordering::SeqCst), 0);
+    }
+
+    /// Between sessions the display is changed only when nobody uses it; a
+    /// connection counts as using it from the start of its setup.
+    #[test]
+    fn a_connecting_client_is_in_use_before_it_is_counted() {
+        let t = SessionTracker::default();
+        assert!(!t.in_use());
+        let starting = t.starting();
+        assert_eq!(t.count.load(Ordering::SeqCst), 0);
+        assert!(t.in_use());
+        #[cfg(target_os = "macos")]
+        assert!(t.try_idle().is_none());
+        t.enter();
+        drop(starting);
+        assert!(t.in_use());
+        t.leave();
+        assert!(!t.in_use());
+        // A setup that failed was never counted.
+        drop(t.starting());
+        assert!(!t.in_use());
+        #[cfg(target_os = "macos")]
+        assert!(t.try_idle().is_some());
     }
 
     #[test]

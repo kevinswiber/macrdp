@@ -78,6 +78,9 @@ fn front_pid() -> Option<libc::pid_t> {
 }
 
 pub(super) fn request(id: u32, bounds: Rect, selection: Option<Arc<Selection>>) {
+    if !super::on_console() {
+        return;
+    }
     let display = crate::virtual_display::current_id(id);
     if CGDisplay::new(display).is_main() != selection.is_some() {
         tracing::info!("RDPEI skipped window move on unexpected display");
@@ -194,6 +197,10 @@ fn timely(elapsed: Duration, selective_write: bool) -> bool {
 
 impl Request {
     fn current(&self, final_check: bool) -> bool {
+        // Fast user switching can happen while the AX request is queued.
+        if !super::on_console() {
+            return false;
+        }
         let screen = CGDisplay::new(self.display);
         let b = screen.bounds();
         screen.is_active()

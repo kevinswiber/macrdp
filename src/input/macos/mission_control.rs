@@ -65,6 +65,9 @@ pub(super) fn open(source: &'static str, overview: Option<&OverviewHint>) {
     use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
     use objc2_foundation::{NSError, NSString, NSURL};
 
+    if !super::on_console() {
+        return;
+    }
     if let Some(overview) = overview {
         overview.begin();
     }

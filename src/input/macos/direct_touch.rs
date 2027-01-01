@@ -109,6 +109,8 @@ impl RdpeiHandler for Channel {
                 // Don't let a touch steal a button owned by a real mouse.
                 if inner.right_down
                     || inner.middle_down
+                    || inner.back_down
+                    || inner.forward_down
                     || (inner.left_down && !session.gesture.dragging())
                 {
                     session.gesture.cancel();
