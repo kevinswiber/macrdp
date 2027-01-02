@@ -1351,7 +1351,7 @@ pub(crate) use macos::return_windows::install as install_window_return;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::selective::LocalPlacement;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::text_focus::{editable_at, Press, Probe};
+pub(crate) use macos::text_focus::{editable_at, Press, Probe, ScreenHeights};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use macos::text_focus::{test_front_pid, test_press};
 

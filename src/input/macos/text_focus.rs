@@ -26,6 +26,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod safari;
+use safari::Hits;
+pub(crate) use safari::ScreenHeights;
+
 const MESSAGE_TIMEOUT: f32 = 0.12;
 const SETTLE: Duration = Duration::from_millis(50);
 
@@ -234,7 +238,7 @@ unsafe fn dialog_launcher(
 // dialog, which must contain the newly focused search form on the same
 // page. Require a direct hit at the field's center as well.
 unsafe fn linked_search(
-    system: *mut c_void,
+    hits: &Hits<'_>,
     pid: libc::pid_t,
     launcher: &Launcher,
     dialog: &CFType,
@@ -268,7 +272,7 @@ unsafe fn linked_search(
             return Some(
                 parent(&group, pid)? == *dialog
                     && contains(rect, left + w / 2., top + h / 2.)
-                    && hit_test(system, pid, left + w / 2., top + h / 2.)? == *focused,
+                    && hits.at(pid, left + w / 2., top + h / 2.)? == *focused,
             );
         }
         group = parent(&group, pid)?;
@@ -280,7 +284,7 @@ unsafe fn linked_search(
 // or focus a linked dialog. Keep retries on the original page and window.
 unsafe fn resolve_focus(
     app: *mut c_void,
-    system: *mut c_void,
+    hits: &Hits<'_>,
     pid: libc::pid_t,
     point: (f64, f64),
     at: Instant,
@@ -301,7 +305,7 @@ unsafe fn resolve_focus(
     if !current() {
         return None;
     }
-    let target = hit_test(system, pid, point.0, point.1)?;
+    let target = hits.at(pid, point.0, point.1)?;
     let already_editor = matches!(
         role_of(&target)?.as_str(),
         "AXTextField" | "AXTextArea" | "AXComboBox"
@@ -367,7 +371,7 @@ unsafe fn resolve_focus(
         if already_editor && next != target {
             return None;
         }
-        let hit = hit_test(system, pid, point.0, point.1)?;
+        let hit = hits.at(pid, point.0, point.1)?;
         if hit == next {
             return Some(next);
         }
@@ -383,7 +387,7 @@ unsafe fn resolve_focus(
 // Safari sometimes returns the enclosing group instead of the focused
 // element. Never accept arbitrary ancestors, siblings, buttons or links.
 unsafe fn group_hit(
-    system: *mut c_void,
+    hits: &Hits<'_>,
     pid: libc::pid_t,
     focused: &CFType,
     hit: &CFType,
@@ -413,7 +417,7 @@ unsafe fn group_hit(
         _ => false,
     };
     let (left, top, width, height) = rect;
-    Some(web && hit_test(system, pid, left + width / 2., top + height / 2.)? == *focused)
+    Some(web && hits.at(pid, left + width / 2., top + height / 2.)? == *focused)
 }
 
 // Distinguish an absent optional attribute from a timeout or malformed reply.
@@ -436,7 +440,14 @@ unsafe fn optional<T: ConcreteCFType>(
     }
 }
 
-fn sample(x: f64, y: f64, at: Instant, press: Press, current: &impl Fn() -> bool) -> Option<bool> {
+fn sample(
+    x: f64,
+    y: f64,
+    at: Instant,
+    press: Press,
+    heights: &ScreenHeights,
+    current: &impl Fn() -> bool,
+) -> Option<bool> {
     if !current()
         || !(x as f32).is_finite()
         || !(y as f32).is_finite()
@@ -455,16 +466,21 @@ fn sample(x: f64, y: f64, at: Instant, press: Press, current: &impl Fn() -> bool
             return None;
         }
         let _system = CFType::wrap_under_create_rule(system.cast());
+        let mut hits = Hits::new(system, current);
+        let timely = || current() && at.elapsed() < MAX_AGE;
         let launcher = press.hit(at).and_then(|h| {
-            if !current() || at.elapsed() >= MAX_AGE {
+            if !timely() {
                 return None;
             }
-            dialog_launcher(
-                CFType::wrap_under_get_rule(h.0),
-                front_pid()?,
-                (x, y),
-                current,
-            )
+            let pid = front_pid()?;
+            let raw = CFType::wrap_under_get_rule(h.0);
+            let hit = hits
+                .press(&raw, pid, (x, y), heights, &timely)
+                .unwrap_or(raw);
+            if !timely() {
+                return None;
+            }
+            dialog_launcher(hit, pid, (x, y), &timely)
         });
         std::thread::sleep(SETTLE.saturating_sub(at.elapsed()));
         if !current() || at.elapsed() >= MAX_AGE || !active_session() {
@@ -487,7 +503,7 @@ fn sample(x: f64, y: f64, at: Instant, press: Press, current: &impl Fn() -> bool
                 return None;
             }
         }
-        let focused = resolve_focus(app, system, pid, (x, y), at, launcher.as_ref(), current)?;
+        let focused = resolve_focus(app, &hits, pid, (x, y), at, launcher.as_ref(), current)?;
         let field = focused.as_CFTypeRef().cast_mut();
         if !flag(field, "AXFocused")? {
             return None;
@@ -519,14 +535,14 @@ fn sample(x: f64, y: f64, at: Instant, press: Press, current: &impl Fn() -> bool
         if !current() || !active_session() {
             return None;
         }
-        let hit = hit_test(system, pid, x, y)?;
+        let hit = hits.at(pid, x, y)?;
         let matches = if hit == focused {
             inside
         } else if let Some(link) = dialog_search {
-            linked_search(system, pid, link, &hit, &focused, rect)?
+            linked_search(&hits, pid, link, &hit, &focused, rect)?
                 && attribute(app, "AXFocusedWindow")? == link.window
         } else {
-            group_hit(system, pid, &focused, &hit, kind, rect, inside)?
+            group_hit(&hits, pid, &focused, &hit, kind, rect, inside)?
         };
         Some(
             matches
@@ -543,9 +559,10 @@ pub(crate) fn editable_at(
     y: f64,
     at: Instant,
     press: Press,
+    heights: &ScreenHeights,
     current: &impl Fn() -> bool,
 ) -> bool {
-    objc2::rc::autoreleasepool(|_| sample(x, y, at, press, current) == Some(true))
+    objc2::rc::autoreleasepool(|_| sample(x, y, at, press, heights, current) == Some(true))
 }
 
 #[cfg(test)]

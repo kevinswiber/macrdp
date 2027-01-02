@@ -35,12 +35,17 @@ pub(crate) struct Tap {
 
 #[derive(Clone, Default)]
 pub(crate) struct Taps {
+    heights: Arc<crate::input::ScreenHeights>,
     resize: PendingResize,
     last: Arc<Mutex<Option<Tap>>>,
     generation: Arc<AtomicU64>,
 }
 
 impl Taps {
+    pub(crate) fn from_env() -> Option<Self> {
+        (std::env::var("MACRDP_AUTO_KEYBOARD").as_deref() == Ok("1")).then(Self::default)
+    }
+
     pub(crate) fn cancel(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.last.lock().unwrap().take();
@@ -93,28 +98,25 @@ pub(crate) struct Factory {
     suppressed: SuppressedFlag,
 }
 
-impl Factory {
-    pub(crate) fn from_env(
+impl Taps {
+    pub(crate) fn install(
+        mut self,
         input: &MacInputHandler,
         suppressed: SuppressedFlag,
         resize: PendingResize,
-    ) -> Option<Self> {
-        if std::env::var("MACRDP_AUTO_KEYBOARD").as_deref() != Ok("1") {
-            return None;
-        }
-        let taps = Taps {
-            resize,
-            ..Taps::default()
-        };
-        input.track_taps(taps.clone());
-        Some(Self {
-            taps,
+    ) -> Factory {
+        self.resize = resize;
+        input.track_taps(self.clone());
+        Factory {
+            taps: self,
             events: Arc::default(),
             available: Arc::new(Semaphore::new(1)),
             suppressed,
-        })
+        }
     }
+}
 
+impl Factory {
     pub(crate) fn connect(self, events: UnboundedSender<ServerEvent>) {
         let _ = self.events.set(events);
     }
@@ -204,6 +206,7 @@ impl SvcProcessor for DeskKey {
         };
         let live = Arc::downgrade(&self.live);
         let suppressed = f.suppressed.snapshot();
+        let heights = f.taps.heights.clone();
         let resize = f.taps.resize.clone();
         let at = tap.at;
         let is_current = move || {
@@ -225,6 +228,7 @@ impl SvcProcessor for DeskKey {
                         tap.point.1,
                         at,
                         tap.press,
+                        &heights,
                         &is_current,
                     )
                     || !is_current()

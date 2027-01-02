@@ -4268,6 +4268,9 @@ async fn async_main() -> Result<()> {
     #[cfg(not(target_os = "macos"))]
     let physical_main_id: u32 = 0;
     main_display::set_physical_main(physical_main_id);
+    // Seed the optional tap check before a virtual display can become main.
+    #[cfg(target_os = "macos")]
+    let keyboard_taps = desk_keyboard::Taps::from_env();
 
     // Where the last session size is remembered (virtual display with
     // client-resolution auto-adopt only; src/last_size.rs).
@@ -5014,11 +5017,13 @@ async fn async_main() -> Result<()> {
         gfx.as_ref(),
     );
     #[cfg(target_os = "macos")]
-    let keyboard = desk_keyboard::Factory::from_env(
-        &input_handler,
-        display_suppressed.clone(),
-        display.pending_resize.clone(),
-    );
+    let keyboard = keyboard_taps.map(|taps| {
+        taps.install(
+            &input_handler,
+            display_suppressed.clone(),
+            display.pending_resize.clone(),
+        )
+    });
     if args.pixel_scroll || rdpei_factory.is_some() || args.ctrl_up_mission_control {
         info!(
             pixel_scroll = args.pixel_scroll,
