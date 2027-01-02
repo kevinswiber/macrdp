@@ -5,10 +5,12 @@ use super::{
     focused_window::{attribute, flag, front_pid, AXUIElementGetTypeID},
     return_windows::{frame, AXUIElementIsAttributeSettable},
     AXUIElementCopyAttributeValue, AXUIElementCopyElementAtPosition, AXUIElementCreateApplication,
-    AXUIElementCreateSystemWide, AXUIElementGetPid, AXUIElementSetMessagingTimeout,
+    AXUIElementCreateSystemWide, AXUIElementGetPid, AXUIElementSetMessagingTimeout, AxRef,
     AX_ERROR_SUCCESS,
 };
+use crate::desk_keyboard::MAX_AGE;
 use core_foundation::{
+    array::CFArray,
     base::{CFType, TCFType},
     boolean::CFBoolean,
     string::CFString,
@@ -17,10 +19,15 @@ use core_foundation::{
 use std::{
     ffi::c_void,
     ptr,
+    sync::{
+        mpsc::{sync_channel, Receiver, SyncSender},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
 const MESSAGE_TIMEOUT: f32 = 0.12;
+const SETTLE: Duration = Duration::from_millis(50);
 
 fn active_session() -> bool {
     super::on_console() && crate::virtual_display::screen_is_locked() == Some(false)
@@ -123,15 +130,161 @@ unsafe fn web_area(
     None
 }
 
-// Some web search buttons replace themselves with an editor after a
-// transition. Only wait for that button, on the same page and window.
-// Keep the normal 50 ms path for controls which are already focused.
+// The normal click hit-test can still see the opener before WebKit
+// replaces the page with a modal. Transfer that exact element through
+// a one-shot channel owned by this press, never by a global coordinate.
+pub(crate) struct Probe(SyncSender<AxRef>);
+pub(crate) struct Press(Arc<Mutex<Option<Receiver<AxRef>>>>);
+
+impl Press {
+    pub(crate) fn start() -> (Probe, Self) {
+        let (sender, receiver) = sync_channel(1);
+        // Idle clients and long presses must not pin an unclaimed AX
+        // element. The input thread never waits on the hit-test worker.
+        let pending = Arc::new(Mutex::new(None));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            *pending.lock().unwrap() = Some(receiver);
+            let unclaimed = Arc::downgrade(&pending);
+            let expires = tokio::time::Instant::now() + MAX_AGE;
+            runtime.spawn(async move {
+                tokio::time::sleep_until(expires).await;
+                if let Some(slot) = unclaimed.upgrade() {
+                    slot.lock().unwrap().take();
+                }
+            });
+        }
+        (Probe(sender), Self(pending))
+    }
+
+    fn hit(self, at: Instant) -> Option<AxRef> {
+        let receiver = self.0.lock().unwrap().take()?;
+        // Overlap the click hit-test with the usual settling time, while
+        // reserving time for the focused-field check if the hit-test stalls.
+        receiver
+            .recv_timeout(SETTLE.saturating_sub(at.elapsed()))
+            .ok()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_press(point: (f64, f64), probe: Probe) {
+    super::update_focus_from_click(point.0, point.1, true, Some(probe));
+}
+
+impl Probe {
+    // SAFETY: this is the click worker's live, retained hit. No new AX
+    // reads until a client asks about the matching release.
+    pub(super) unsafe fn observe(self, hit: *mut c_void) {
+        let _ = self.0.try_send(AxRef::retain(hit));
+    }
+}
+
+struct Launcher {
+    element: CFType,
+    page: CFType,
+    window: CFType,
+}
+
+unsafe fn linked_elements(element: &CFType) -> Option<CFArray> {
+    attribute(element.as_CFTypeRef().cast_mut(), "AXLinkedUIElements")?.downcast_into()
+}
+
+unsafe fn dialog_launcher(
+    hit: CFType,
+    pid: libc::pid_t,
+    point: (f64, f64),
+    current: &impl Fn() -> bool,
+) -> Option<Launcher> {
+    if !prepare(&hit, pid) {
+        return None;
+    }
+    let element = match role_of(&hit)?.as_str() {
+        "AXStaticText" => parent(&hit, pid)?,
+        "AXLink" | "AXButton" => hit,
+        _ => return None,
+    };
+    let raw = element.as_CFTypeRef().cast_mut();
+    if !matches!(role_of(&element)?.as_str(), "AXLink" | "AXButton")
+        || !flag(raw, "AXHasPopup")?
+        || ax_string_attr(raw, "AXPopupValue")? != "dialog"
+        // An in-page anchor can initially refer to a section and then to
+        // whatever content remains visible in it when a modal opens.
+        || !linked_elements(&element)?.is_empty()
+        || !contains(frame(raw)?, point.0, point.1)
+        || !current()
+    {
+        return None;
+    }
+    let window = attribute(raw, "AXWindow")?;
+    if !prepare(&window, pid) {
+        return None;
+    }
+    let page = web_area(&element, pid, current)?;
+    if !current() || front_pid()? != pid {
+        return None;
+    }
+    Some(Launcher {
+        element,
+        page,
+        window,
+    })
+}
+
+// A backdrop alone proves nothing. The launcher must name this exact
+// dialog, which must contain the newly focused search form on the same
+// page. Require a direct hit at the field's center as well.
+unsafe fn linked_search(
+    system: *mut c_void,
+    pid: libc::pid_t,
+    launcher: &Launcher,
+    dialog: &CFType,
+    focused: &CFType,
+    rect: Bounds,
+) -> Option<bool> {
+    let field = focused.as_CFTypeRef().cast_mut();
+    let subrole = |e: &CFType| ax_string_attr(e.as_CFTypeRef().cast_mut(), "AXSubrole");
+    if role_of(dialog)? != "AXGroup"
+        || subrole(dialog)? != "AXApplicationDialog"
+        || parent(dialog, pid)? != launcher.page
+        || !settable(field, "AXSelectedTextRange")
+    {
+        return None;
+    }
+    let targets = linked_elements(&launcher.element)?;
+    if targets.len() != 1 {
+        return None;
+    }
+    let target = *targets.get(0)?;
+    if target.is_null() || CFType::wrap_under_get_rule(target) != *dialog {
+        return None;
+    }
+    let mut group = parent(focused, pid)?;
+    for _ in 0..3 {
+        if role_of(&group)? != "AXGroup" {
+            break;
+        }
+        if subrole(&group).as_deref() == Some("AXLandmarkSearch") {
+            let (left, top, w, h) = rect;
+            return Some(
+                parent(&group, pid)? == *dialog
+                    && contains(rect, left + w / 2., top + h / 2.)
+                    && hit_test(system, pid, left + w / 2., top + h / 2.)? == *focused,
+            );
+        }
+        group = parent(&group, pid)?;
+    }
+    None
+}
+
+// Some web controls acquire focus late, replace a button with an editor,
+// or focus a linked dialog. Keep retries on the original page and window.
 unsafe fn resolve_focus(
     app: *mut c_void,
     system: *mut c_void,
     pid: libc::pid_t,
     point: (f64, f64),
     at: Instant,
+    launcher: Option<&Launcher>,
     current: &impl Fn() -> bool,
 ) -> Option<CFType> {
     let focus = || {
@@ -139,18 +292,32 @@ unsafe fn resolve_focus(
         prepare(&e, pid).then_some(e)
     };
     let initial = focus()?;
-    if !matches!(role_of(&initial)?.as_str(), "AXWebArea" | "AXButton") {
+    if !matches!(
+        role_of(&initial)?.as_str(),
+        "AXWebArea" | "AXButton" | "AXLink"
+    ) {
         return Some(initial);
     }
     if !current() {
         return None;
     }
-    let button = hit_test(system, pid, point.0, point.1)?;
-    if role_of(&button)? != "AXButton" {
-        return None;
-    }
-    let page = web_area(&button, pid, current)?;
-    if initial != page && initial != button {
+    let target = hit_test(system, pid, point.0, point.1)?;
+    let already_editor = matches!(
+        role_of(&target)?.as_str(),
+        "AXTextField" | "AXTextArea" | "AXComboBox"
+    );
+    let page = if let Some(link) = launcher {
+        if initial != link.page && initial != link.element {
+            return None;
+        }
+        link.page.clone()
+    } else {
+        if !already_editor && role_of(&target)? != "AXButton" {
+            return None;
+        }
+        web_area(&target, pid, current)?
+    };
+    if launcher.is_none() && initial != page && initial != target {
         return None;
     }
     let window = attribute(app, "AXFocusedWindow")?;
@@ -182,7 +349,7 @@ unsafe fn resolve_focus(
         if candidate.as_ref().is_some_and(|e| e != &next) {
             return None;
         }
-        if next == page || next == button {
+        if next == page || next == initial || (!already_editor && next == target) {
             continue;
         }
         if !matches!(
@@ -194,12 +361,18 @@ unsafe fn resolve_focus(
         if web_area(&next, pid, current)? != page || !current() {
             return None;
         }
+        if launcher.is_some() {
+            return Some(next);
+        }
+        if already_editor && next != target {
+            return None;
+        }
         let hit = hit_test(system, pid, point.0, point.1)?;
         if hit == next {
             return Some(next);
         }
         // A browser may move focus before updating the hit target.
-        if hit != button && (role_of(&hit)? != "AXGroup" || parent(&next, pid)? != hit) {
+        if hit != target && (role_of(&hit)? != "AXGroup" || parent(&next, pid)? != hit) {
             return None;
         }
         candidate = Some(next);
@@ -263,18 +436,42 @@ unsafe fn optional<T: ConcreteCFType>(
     }
 }
 
-fn sample(x: f64, y: f64, at: Instant, current: &impl Fn() -> bool) -> Option<bool> {
-    if !(x as f32).is_finite()
+fn sample(x: f64, y: f64, at: Instant, press: Press, current: &impl Fn() -> bool) -> Option<bool> {
+    if !current()
+        || !(x as f32).is_finite()
         || !(y as f32).is_finite()
         || !active_session()
         || !crate::input::accessibility_access(false)
     {
         return None;
     }
-    let pid = front_pid()?;
     // SAFETY: Create/Copy return retained references. Keep each owner alive
     // across all uses of its raw pointer and type-check AX attributes.
     unsafe {
+        // Use the global bound_ax_calls timeout. Changing it here would
+        // change it for every Accessibility client in the server.
+        let system = AXUIElementCreateSystemWide();
+        if system.is_null() {
+            return None;
+        }
+        let _system = CFType::wrap_under_create_rule(system.cast());
+        let launcher = press.hit(at).and_then(|h| {
+            if !current() || at.elapsed() >= MAX_AGE {
+                return None;
+            }
+            dialog_launcher(
+                CFType::wrap_under_get_rule(h.0),
+                front_pid()?,
+                (x, y),
+                current,
+            )
+        });
+        std::thread::sleep(SETTLE.saturating_sub(at.elapsed()));
+        if !current() || at.elapsed() >= MAX_AGE || !active_session() {
+            return None;
+        }
+
+        let pid = front_pid()?;
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
             return None;
@@ -285,14 +482,12 @@ fn sample(x: f64, y: f64, at: Instant, current: &impl Fn() -> bool) -> Option<bo
         {
             return None;
         }
-        // Hit-test globally using the server's existing bound_ax_calls
-        // timeout. Setting it here would affect every AX client in macrdp.
-        let system = AXUIElementCreateSystemWide();
-        if system.is_null() {
-            return None;
+        if let Some(link) = &launcher {
+            if !prepare(&link.element, pid) || attribute(app, "AXFocusedWindow")? != link.window {
+                return None;
+            }
         }
-        let _system = CFType::wrap_under_create_rule(system.cast());
-        let focused = resolve_focus(app, system, pid, (x, y), at, current)?;
+        let focused = resolve_focus(app, system, pid, (x, y), at, launcher.as_ref(), current)?;
         let field = focused.as_CFTypeRef().cast_mut();
         if !flag(field, "AXFocused")? {
             return None;
@@ -309,7 +504,12 @@ fn sample(x: f64, y: f64, at: Instant, current: &impl Fn() -> bool) -> Option<bo
         // a settable value. Require a text selection API for a combo box.
         let rect = frame(field)?;
         let inside = contains(rect, x, y);
-        if !(inside || (kind == Field::Area && in_line_padding(rect, x, y)))
+        let dialog_search = launcher
+            .as_ref()
+            .filter(|_| subrole.as_deref() == Some("AXSearchField"));
+        if !(inside
+            || (kind == Field::Area && in_line_padding(rect, x, y))
+            || dialog_search.is_some())
             || !settable(field, "AXValue")
             || (kind == Field::Combo && !settable(field, "AXSelectedTextRange"))
         {
@@ -322,6 +522,9 @@ fn sample(x: f64, y: f64, at: Instant, current: &impl Fn() -> bool) -> Option<bo
         let hit = hit_test(system, pid, x, y)?;
         let matches = if hit == focused {
             inside
+        } else if let Some(link) = dialog_search {
+            linked_search(system, pid, link, &hit, &focused, rect)?
+                && attribute(app, "AXFocusedWindow")? == link.window
         } else {
             group_hit(system, pid, &focused, &hit, kind, rect, inside)?
         };
@@ -335,18 +538,40 @@ fn sample(x: f64, y: f64, at: Instant, current: &impl Fn() -> bool) -> Option<bo
     }
 }
 
-pub(crate) fn editable_at(x: f64, y: f64, at: Instant, current: &impl Fn() -> bool) -> bool {
-    objc2::rc::autoreleasepool(|_| sample(x, y, at, current) == Some(true))
+pub(crate) fn editable_at(
+    x: f64,
+    y: f64,
+    at: Instant,
+    press: Press,
+    current: &impl Fn() -> bool,
+) -> bool {
+    objc2::rc::autoreleasepool(|_| sample(x, y, at, press, current) == Some(true))
 }
 
 #[cfg(test)]
 pub(crate) fn test_front_pid() -> Option<i32> {
-    objc2::rc::autoreleasepool(|_| front_pid())
+    objc2::rc::autoreleasepool(|_| {
+        let pid = front_pid()?;
+        (super::ax_focused_application_pid()? == pid).then_some(pid)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unclaimed_click_hit_expires_without_later_input() {
+        let (_probe, press) = Press::start();
+        assert!(press.0.lock().unwrap().is_some());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while press.0.lock().unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn allow_only_known_fields_and_appkit_text_views() {

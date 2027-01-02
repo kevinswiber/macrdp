@@ -15,18 +15,18 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot, OwnedSemaphorePermit, Semaphor
 
 use crate::{
     capture::{PendingResize, SuppressedFlag},
-    input::MacInputHandler,
+    input::{MacInputHandler, Press, Probe},
 };
 
 const NAME: ChannelName = ChannelName::from_static(b"deskkey\0");
 // Start close to the click. Only an observed transition on the same
 // web page may keep searching after this point.
-const MAX_AGE: Duration = Duration::from_millis(120);
+pub(crate) const MAX_AGE: Duration = Duration::from_millis(120);
 // Leave time for the reply on the client's 600 ms timer.
 const REPLY_LIMIT: Duration = Duration::from_millis(500);
-const SETTLE: Duration = Duration::from_millis(50);
 
-struct Tap {
+pub(crate) struct Tap {
+    press: Press,
     display: u64,
     raster: (u16, u16),
     point: (f64, f64),
@@ -46,16 +46,31 @@ impl Taps {
         self.last.lock().unwrap().take();
     }
 
-    pub(crate) fn posted(&self, raster: (u16, u16), point: (f64, f64)) {
-        let Some(display) = self.resize.settled_generation() else {
+    pub(crate) fn pressed(&self, raster: (u16, u16), point: (f64, f64)) -> Option<(Probe, Tap)> {
+        let display = self.resize.settled_generation()?;
+        let (probe, press) = Press::start();
+        Some((
+            probe,
+            Tap {
+                press,
+                display,
+                raster,
+                point,
+                at: Instant::now(),
+            },
+        ))
+    }
+
+    pub(crate) fn posted(&self, mut tap: Tap, raster: (u16, u16), point: (f64, f64)) {
+        if tap.raster != raster
+            || tap.point != point
+            || tap.at.elapsed() >= MAX_AGE
+            || self.resize.settled_generation() != Some(tap.display)
+        {
             return;
-        };
-        *self.last.lock().unwrap() = Some(Tap {
-            display,
-            raster,
-            point,
-            at: Instant::now(),
-        });
+        }
+        tap.at = Instant::now();
+        *self.last.lock().unwrap() = Some(tap);
     }
 
     fn take(&self, request: &[u8], joined: Instant) -> Option<(Tap, u32)> {
@@ -203,10 +218,15 @@ impl SvcProcessor for DeskKey {
                 return;
             }
             tokio::task::spawn_blocking(move || {
-                std::thread::sleep(SETTLE.saturating_sub(at.elapsed()));
                 if at.elapsed() >= MAX_AGE
                     || !is_current()
-                    || !crate::input::editable_at(tap.point.0, tap.point.1, at, &is_current)
+                    || !crate::input::editable_at(
+                        tap.point.0,
+                        tap.point.1,
+                        at,
+                        tap.press,
+                        &is_current,
+                    )
                     || !is_current()
                 {
                     return;
@@ -256,6 +276,11 @@ mod tests {
         }
     }
 
+    fn post(taps: &Taps, point: (f64, f64)) {
+        let (_, tap) = taps.pressed((259, 516), point).unwrap();
+        taps.posted(tap, (259, 516), point);
+    }
+
     #[tokio::test]
     async fn disconnect_aborts_a_lookup_even_before_the_worker_is_free() {
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -266,7 +291,7 @@ mod tests {
             .clone()
             .try_acquire_owned()
             .unwrap();
-        channel.factory.taps.posted((259, 516), (5., 4.));
+        post(&channel.factory.taps, (5., 4.));
         assert!(channel.process(&QUERY).unwrap().is_empty());
         let queued = channel.waiting.clone().unwrap();
         tokio::task::yield_now().await;
@@ -305,12 +330,31 @@ mod tests {
         let before = taps.resize.settled_generation().unwrap();
         for _ in 0..2 {
             let joined = Instant::now();
+            let (_, tap) = taps.pressed((259, 516), (20., 20.)).unwrap();
             taps.resize.request(1200, 800);
-            taps.posted((259, 516), (20., 20.));
-            assert!(taps.take(&QUERY, joined).is_none());
+            assert!(taps.pressed((259, 516), (20., 20.)).is_none());
             assert_eq!(taps.resize.take_settled(Duration::ZERO), Some((1200, 800)));
             assert_ne!(taps.resize.settled_generation(), Some(before));
+            taps.posted(tap, (259, 516), (20., 20.));
+            assert!(taps.take(&QUERY, joined).is_none());
         }
+    }
+
+    #[test]
+    fn a_press_must_still_match_the_release_in_both_coordinate_spaces() {
+        let taps = Taps::default();
+        let joined = Instant::now();
+        let down = || taps.pressed((259, 516), (20., 20.)).unwrap().1;
+        taps.posted(down(), (260, 516), (20., 20.));
+        assert!(taps.last.lock().unwrap().is_none());
+        taps.posted(down(), (259, 516), (20., 21.));
+        assert!(taps.take(&QUERY, joined).is_none());
+        let mut old = down();
+        old.at -= MAX_AGE;
+        taps.posted(old, (259, 516), (20., 20.));
+        assert!(taps.take(&QUERY, joined).is_none());
+        taps.posted(down(), (259, 516), (20., 20.));
+        assert!(taps.take(&QUERY, joined).is_some());
     }
 
     #[tokio::test]
@@ -321,11 +365,33 @@ mod tests {
         let x = var("MACRDP_FOCUS_X").unwrap().parse().unwrap();
         let y = var("MACRDP_FOCUS_Y").unwrap().parse().unwrap();
         let expected = var("MACRDP_FOCUS_EXPECT").unwrap().parse::<bool>().unwrap();
+        crate::input::bound_ax_calls();
         assert!(crate::input::accessibility_access(false));
         assert_eq!(crate::input::test_front_pid(), Some(pid));
         let (events, mut out) = tokio::sync::mpsc::unbounded_channel();
         let mut channel = test_channel(events);
-        channel.factory.taps.posted((259, 516), (x, y));
+        let start = || {
+            let (probe, tap) = channel.factory.taps.pressed((259, 516), (x, y)).unwrap();
+            crate::input::test_press((x, y), probe);
+            tap
+        };
+        let tap = if var("MACRDP_FOCUS_WAIT").as_deref() == Ok("1") {
+            // The external fixture can synchronize a real click with
+            // this synthetic receipt without counting process startup.
+            use std::io::{Read, Write};
+            println!("ready for test tap");
+            std::io::stdout().flush().unwrap();
+            let mut signal = [0; 1];
+            std::io::stdin().read_exact(&mut signal).unwrap();
+            assert_eq!(signal, [1]);
+            let press = start();
+            std::io::stdin().read_exact(&mut signal).unwrap();
+            assert_eq!(signal, [2]);
+            press
+        } else {
+            start()
+        };
+        channel.factory.taps.posted(tap, (259, 516), (x, y));
         assert!(channel.process(&QUERY).unwrap().is_empty());
         // Await either the queued response or the worker releasing its permit.
         let received = tokio::time::timeout(REPLY_LIMIT, async {
@@ -368,13 +434,13 @@ mod tests {
         let taps = Taps::default();
         let joined = Instant::now();
         assert!(taps.take(&QUERY, joined).is_none());
-        let post = || taps.posted((259, 516), (134.5, -89.0));
+        let post = || post(&taps, (134.5, -89.0));
         post();
         let (tap, token) = taps.take(&QUERY, joined).unwrap();
         assert_eq!((tap.point, token), ((134.5, -89.0), 0xffab0012));
         assert!(taps.take(&QUERY, joined).is_none());
         post();
-        assert!(taps.take(&QUERY, Instant::now() + SETTLE).is_none());
+        assert!(taps.take(&QUERY, Instant::now() + MAX_AGE).is_none());
         post();
         taps.cancel();
         assert!(taps.take(&QUERY, joined).is_none());

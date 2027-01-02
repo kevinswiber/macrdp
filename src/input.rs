@@ -1351,9 +1351,9 @@ pub(crate) use macos::return_windows::install as install_window_return;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::selective::LocalPlacement;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::text_focus::editable_at;
+pub(crate) use macos::text_focus::{editable_at, Press, Probe};
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) use macos::text_focus::test_front_pid;
+pub(crate) use macos::text_focus::{test_front_pid, test_press};
 
 /// Whether input may be posted as hardware (`kCGHIDEventTap`), which reaches
 /// the session on the Mac's screen: only while macrdp's own session is
@@ -1690,7 +1690,7 @@ mod macos {
 
     pub struct Inner {
         pub(super) taps: Option<crate::desk_keyboard::Taps>,
-        tap_down: Option<(u16, u16)>,
+        tap_down: Option<crate::desk_keyboard::Tap>,
         source: CGEventSource,
         // Source for modifier FlagsChanged events. See `Inner::new`.
         source_hid: CGEventSource,
@@ -2921,12 +2921,20 @@ mod macos {
                 MouseButton::Left => {
                     let down = self.tap_down.take();
                     let held = self.left_down;
-                    let posted = self.button(CGMouseButton::Left, pressed);
-                    if let (Some(taps), Some(point), true) = (&self.taps, point, posted) {
-                        if pressed && !held {
-                            self.tap_down = Some(point);
-                        } else if !pressed && held && down == Some(point) {
-                            taps.posted(point, (self.last_x, self.last_y));
+                    let location = (self.last_x, self.last_y);
+                    let pending = match (&self.taps, point) {
+                        (Some(taps), Some(raster)) if pressed && !held => {
+                            taps.pressed(raster, location)
+                        }
+                        _ => None,
+                    };
+                    let (probe, next) = pending.unzip();
+                    if self.post_button(CGMouseButton::Left, pressed, probe) {
+                        self.tap_down = next;
+                        if let (Some(taps), Some(raster), Some(tap)) = (&self.taps, point, down) {
+                            if !pressed && held {
+                                taps.posted(tap, raster, location);
+                            }
                         }
                     }
                 }
@@ -3096,6 +3104,15 @@ mod macos {
         }
 
         fn button(&mut self, button: CGMouseButton, down: bool) -> bool {
+            self.post_button(button, down, None)
+        }
+
+        fn post_button(
+            &mut self,
+            button: CGMouseButton,
+            down: bool,
+            probe: Option<text_focus::Probe>,
+        ) -> bool {
             // A left click on the app-switcher HUD switches to the app it's on
             // (anywhere else on the panel does nothing), as in the native
             // switcher. The click is swallowed, down and up, so it never
@@ -3200,7 +3217,8 @@ mod macos {
             // Windows-style Ctrl+click opens a link in a new tab (Cmd+click)
             // rather than firing a secondary/context click.
             ev.set_flags(self.mouse_flags(remapped));
-            ev.post(input_tap());
+            let destination = input_tap();
+            ev.post(destination);
 
             // On a button-down, record which app's window is under the cursor so
             // the Ctrl→Cmd suppression knows the real focus target — the only way
@@ -3219,7 +3237,9 @@ mod macos {
             );
             let remap_on = super::MAP_CTRL_TO_CMD.load(std::sync::atomic::Ordering::Relaxed);
             if down && (activating_click || remap_on) {
-                update_focus_from_click(self.last_x, self.last_y, activating_click);
+                let probe = probe
+                    .filter(|_| activating_click && matches!(destination, CGEventTapLocation::HID));
+                update_focus_from_click(self.last_x, self.last_y, activating_click, probe);
             }
             true
         }
@@ -4027,9 +4047,15 @@ mod macos {
     /// newest runs. (A shorter AX messaging timeout isn't used because setting
     /// one on the system-wide element changes it process-wide, which would also
     /// cut short the switcher's window raises on slow apps.)
-    fn update_focus_from_click(x: f64, y: f64, activating_click: bool) {
+    fn update_focus_from_click(
+        x: f64,
+        y: f64,
+        activating_click: bool,
+        probe: Option<text_focus::Probe>,
+    ) {
         use std::sync::{Condvar, Mutex, OnceLock};
-        static SLOT: Mutex<Option<(f64, f64, bool)>> = Mutex::new(None);
+        type Job = (f64, f64, bool, Option<text_focus::Probe>);
+        static SLOT: Mutex<Option<Job>> = Mutex::new(None);
         static WAKE: Condvar = Condvar::new();
         static STARTED: OnceLock<()> = OnceLock::new();
         STARTED.get_or_init(|| {
@@ -4043,17 +4069,22 @@ mod macos {
                         }
                         g.take()
                     };
-                    if let Some((x, y, activating)) = job {
-                        hit_test_click_focus(x, y, activating);
+                    if let Some((x, y, activating, probe)) = job {
+                        hit_test_click_focus(x, y, activating, probe);
                     }
                 });
         });
-        *SLOT.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y, activating_click));
+        *SLOT.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y, activating_click, probe));
         WAKE.notify_one();
     }
 
     /// The hit-test itself, for `update_focus_from_click`'s worker thread.
-    fn hit_test_click_focus(x: f64, y: f64, activating_click: bool) {
+    fn hit_test_click_focus(
+        x: f64,
+        y: f64,
+        activating_click: bool,
+        probe: Option<text_focus::Probe>,
+    ) {
         unsafe {
             use std::ffi::c_void;
             let systemwide = AXUIElementCreateSystemWide();
@@ -4084,6 +4115,11 @@ mod macos {
             // A menu-bar status item (menu extra) belongs to its app, but
             // clicking it opens a menu without activating that app.
             let menu_extra = ax_string_attr(element, "AXSubrole").as_deref() == Some("AXMenuExtra");
+            if let Some(probe) = probe {
+                if pid_err == AX_ERROR_SUCCESS && pid > 0 {
+                    probe.observe(element);
+                }
+            }
             CFRelease(element as *const c_void);
             if pid_err != AX_ERROR_SUCCESS || pid <= 0 {
                 return;
